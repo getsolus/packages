@@ -1,9 +1,9 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : open-vm-tools
-version    : 13.1.0
-release    : 390
+version    : 13.1.10
+release    : 391
 source     :
-    - https://github.com/vmware/open-vm-tools/archive/stable-13.1.0.tar.gz : 2fed62074256ff5031609722f666b17921742a98dbec73f1b11121a301d6315b
+    - https://github.com/vmware/open-vm-tools/archive/stable-13.1.10.tar.gz : ef76663e811f92c5b9dd18f3bc2a7a87f9fa3e7c1285101142a02dba9f9ce27d
 homepage   : https://github.com/vmware/open-vm-tools
 license    : LGPL-2.1-or-later
 component  :
@@ -36,18 +36,15 @@ optimize   :
     - no-bind-now
 setup      : |
     pushd open-vm-tools
-    %patch -p1 -i ${pkgfiles}/0001-Don-t-set-Werror-it-s-evil.patch
-    %patch -p1 -i ${pkgfiles}/open-vm-tools-gcc16.patch
 
-    sed -i -e 's|.*common-agent/etc/config/Makefile.*||' configure.ac
-
-    mkdir -p common-agent/etc/config
+    %patch -p2 -i ${pkgfiles}/patches/open-vm-tools-gcc16.patch
 
     %reconfigure \
+        --disable-static \
         --with-kernel-release="%kernel_version_current%" \
         --with-gtk3 \
         --with-gtkmm3 \
-        --disable-static
+        --with-udev-rules-dir=%libdir%/udev/rules.d
 build      : |
     pushd open-vm-tools
     %make
@@ -55,23 +52,32 @@ install    : |
     pushd open-vm-tools
     %make_install
     %install_license COPYING LICENSE
-    popd
 
-    %install_file ${pkgfiles}/vmtoolsd.service ${installdir}/%libdir%/systemd/system/vmtoolsd.service
+    chmod 7755 ${installdir}/usr/bin/vmware-user-suid-wrapper
 
-    # Let LDM know about our aliases
-    %install_file ${pkgfiles}/open-vm-tools.modaliases ${installdir}/usr/share/linux-driver-management/modaliases/open-vm-tools.modaliases
+    # Install systemd services
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/vmtoolsd.service
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/vmware-vmblock-fuse.service
 
-    # Overwrite PAM config
+    # Install modaliases
+    %install_file -t ${installdir}/usr/share/linux-driver-management/modaliases ${pkgfiles}/open-vm-tools.modaliases
+
+    # Install vmware-xdg-detect-de
+    %install_bin scripts/common/vmware-xdg-detect-de
+
+    # Install PAM configuration
     rm -v ${installdir}/etc/pam.d/vmtoolsd
     %install_file ${pkgfiles}/vmtoolsd.pam ${installdir}/usr/share/defaults/etc/pam.d/vmtoolsd
 
-    # Stateless spot for it
+    # Fix autostart location
     %install_dir ${installdir}/usr/share/xdg/autostart/
     mv ${installdir}/etc/xdg/autostart/* ${installdir}/usr/share/xdg/autostart/
 
     # Cleanup
-    find $installdir -type d -empty -print -delete
+    find ${installdir} -type d -empty -print -delete
+check      : |
+    pushd open-vm-tools
+    %make check
 patterns   :
     - modaliases :
         - /usr/share/linux-driver-management/modaliases
