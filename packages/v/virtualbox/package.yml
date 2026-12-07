@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : virtualbox
 version    : 7.2.22
-release    : 426
+release    : 427
 source     :
     - https://download.virtualbox.org/virtualbox/7.2.22/VirtualBox-7.2.22.tar.bz2 : 440a2b3eeb46e7e992961b70ef24f43e95b3c99fa2ab30aac20b963ef9e91ad7
     - https://download.virtualbox.org/virtualbox/7.2.22/VBoxGuestAdditions_7.2.22.iso : fc41354d8b974051fa33ca5a4f9c999a58c6e0dfc595b02a924a544392234b3d
@@ -230,8 +230,26 @@ install    : |
     %install_file ${pkgfiles}/vboxservice.service ${installdir}/%libdir%/systemd/system/vboxservice.service
     %install_file -t ${installdir}/%libdir%/systemd/system-preset/ ${pkgfiles}/60-virtualbox-guest.preset
 
-    # Compress modules with zstd
-    find "${installdir}" -name '*.ko' -exec strip --strip-debug {} \; -exec zstd {} \; -exec rm -v {} \;
+    # Strip debug symbols first (before signing!)
+    find "$installdir" -type f -name '*.ko' -exec strip --strip-unneeded {} +
+
+    # Sign the stripped .ko modules
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        pushd "$installdir/usr/lib64/modules/"
+            find . -type f -name "*.ko" -print0 | while IFS= read -r -d '' file; do
+                /usr/src/linux-headers-%kernel_version_current%/scripts/sign-file \
+                    sha512 \
+                    "$pkgfiles/secureboot-keys/MOK.key" \
+                    "$pkgfiles/secureboot-keys/MOK.cer" \
+                    "${file}"
+                echo "Signed: ${file}"
+            done
+        popd
+    fi
+
+    # Compress signed modules with zstd
+    # TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
+    find "$installdir" -type f -name '*.ko' -exec zstd -19 --rm {} +
 
     # Install Guest Additions ISO
     %install_file ${sources}/VBoxGuestAdditions_*.iso ${installdir}/usr/share/virtualbox/VBoxGuestAdditions.iso
