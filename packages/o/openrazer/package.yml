@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : openrazer
 version    : 3.12.5
-release    : 417
+release    : 418
 source     :
     - https://github.com/openrazer/openrazer/archive/refs/tags/v3.12.5.tar.gz : d82e2b18d1f9abe5ab5f0565c0ffee5fe0eeecd406134749db921093b23f515b
 homepage   : https://openrazer.github.io
@@ -84,8 +84,26 @@ install    : |
     # Now install modaliases for LDM
     %install_file lts-build/${package}.modaliases $installdir/usr/share/linux-driver-management/modaliases/${package}.modaliases
 
-    # Compress modules with zstd
-    find "$installdir" -name '*.ko' -exec strip --strip-debug {} \; -exec zstd {} \; -exec rm -v {} \;
+    # Strip debug symbols first (before signing!)
+    find "$installdir" -type f -name '*.ko' -exec strip --strip-unneeded {} +
+
+    # Sign the stripped .ko modules
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        pushd "$installdir/usr/lib64/modules/"
+            find . -type f -name "*.ko" -print0 | while IFS= read -r -d '' file; do
+                /usr/src/linux-headers-%kernel_version_current%/scripts/sign-file \
+                    sha512 \
+                    "$pkgfiles/secureboot-keys/MOK.key" \
+                    "$pkgfiles/secureboot-keys/MOK.cer" \
+                    "${file}"
+                echo "Signed: ${file}"
+            done
+        popd
+    fi
+
+    # Compress signed modules with zstd
+    # TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
+    find "$installdir" -type f -name '*.ko' -exec zstd -19 --rm {} +
 
     # License
     %install_license openrazer-${version}/LICENSES/*.txt
