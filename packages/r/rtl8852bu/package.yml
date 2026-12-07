@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : rtl8852bu
 version    : 1.19.3
-release    : 111
+release    : 112
 source     :
     - git|https://github.com/morrownr/rtl8852bu-20250826.git : 606ad3ef2d1b6498fb161ad251781e008f7d6a6d
 homepage   : https://github.com/morrownr/rtl8852bu-20250826
@@ -65,7 +65,26 @@ install    : |
     done
 
 
-    find "$installdir" -name '*.ko' -exec strip --strip-debug {} \; -exec zstd {} \; -exec rm -v {} \;
+    # Strip debug symbols first (before signing!)
+    find "$installdir" -type f -name '*.ko' -exec strip --strip-unneeded {} +
+
+    # Sign the stripped .ko modules
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        pushd "$installdir/usr/lib64/modules/"
+            find . -type f -name "*.ko" -print0 | while IFS= read -r -d '' file; do
+                /usr/src/linux-headers-%kernel_version_current%/scripts/sign-file \
+                    sha512 \
+                    "$pkgfiles/secureboot-keys/MOK.key" \
+                    "$pkgfiles/secureboot-keys/MOK.cer" \
+                    "${file}"
+                echo "Signed: ${file}"
+            done
+        popd
+    fi
+
+    # Compress signed modules with zstd
+    # TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
+    find "$installdir" -type f -name '*.ko' -exec zstd -19 --rm {} +
 patterns   :
     - common :
         - /usr/lib/modprobe.d
