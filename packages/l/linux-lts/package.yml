@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : linux-lts
 version    : 6.18.67
-release    : 326
+release    : 327
 source     :
     - https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz : 5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c
 homepage   : https://www.kernel.org/
@@ -71,8 +71,18 @@ setup      : |
     extraVersion="-${release}.lts"
     sed -e "s/^EXTRAVERSION =.*/EXTRAVERSION = $extraVersion/" -i Makefile
 
-    # Ensure config is valid
     install $pkgfiles/config .config
+
+    # Set module sig key if accessible & disallow user MOKs to sign kernels for EACv2
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        cat $pkgfiles/secureboot-keys/MOK.key $pkgfiles/secureboot-keys/MOK.crt > $pkgfiles/signing_key.pem
+        ./scripts/config \
+            --set-str CONFIG_MODULE_SIG_KEY $pkgfiles/signing_key.pem \
+            -e SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN \
+            -d INTEGRITY_MACHINE_KEYRING
+    fi
+
+    # Ensure config is valid
     %make ARCH=x86_64 oldconfig
 
     # Zero stats so that we see how effective the caching is
@@ -99,7 +109,7 @@ install    : |
 
     # Install kernel modules, disable depmod + firmware install
     install -dm00755 $installdir/lib/modules/$kversion
-    %make ARCH=x86_64 INSTALL_MOD_PATH=$installdir/ modules_install KERNELRELEASE=$kversion mod-fw= DEPMOD=/bin/true
+    %make ARCH=x86_64 INSTALL_MOD_PATH=$installdir/ modules_install KERNELRELEASE=$kversion mod-fw= DEPMOD=/bin/true INSTALL_MOD_STRIP=1
 
     # Fix mods
     depmod -b $installdir/ $kversion -a
@@ -117,11 +127,9 @@ install    : |
     ln -sv $kernID.${version}-${release} $installdir/usr/lib64/kernel/lts-vmlinux
     ln -sv initrd-$kernID.${version}-${release} $installdir/usr/lib64/kernel/lts-initrd
 
-    # Strip the kernel modules for the initramfs. We can eke out some slight size improvements by keeping the modules
-    # uncompressed before we compress the entire initramfs.
+    # We can eke out some slight size improvements by keeping the modules uncompressed before we compress the entire initramfs.
     mkdir -p decompressed-modules/lib/modules/
     cp -ra $installdir/usr/lib64/modules/${kversion} decompressed-modules/lib/modules/
-    find "decompressed-modules" -name '*.ko' -print0 | xargs -0 -r -P "$(nproc)" -n 1 strip --strip-unneeded
 
     # We can make the initrd smaller by decompressing the firmware prior to compressing the entire initrd.
     mkdir -p usr/lib/firmware/
@@ -224,9 +232,9 @@ install    : |
     ln -svf build $installdir/usr/lib64/modules/$kversion/source
     ln -srvf ${dstDir} $installdir/usr/lib64/modules/$kversion/build
 
-    # Compress modules with zstd and strip them in the process
+    # Compress modules with zstd. The kernel build already stripped them before signing
     # TODO remove this once the kernel module compression w/ dbginfo is fixed
-    find "$installdir/usr/lib64/modules" -name '*.ko' -exec strip --strip-debug {} \; -exec zstd {} \; -exec rm -v {} \;
+    find "$installdir/usr/lib64/modules" -name '*.ko' -exec zstd {} \; -exec rm -v {} \;
 patterns   :
     - headers : /usr/src
 permanent  :

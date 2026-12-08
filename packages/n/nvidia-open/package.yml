@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : nvidia-open
 version    : 620.85.02 # This has to be kept at the same version as nvidia-utils
-release    : 72
+release    : 73
 source     :
     - https://download.nvidia.com/XFree86/NVIDIA-kernel-module-source/NVIDIA-kernel-module-source-620.85.02.tar.xz : 536c6c2d7c85c18b6c763f35a4e8070713b39b45cd5d0c911613b1985f9bd9b8
 homepage   : https://github.com/NVIDIA/open-gpu-kernel-modules
@@ -74,9 +74,9 @@ install    : |
     pushd current
     %make modules_install PREFIX="%PREFIX%" DESTDIR="%installroot%" KERNEL_UNAME=%kernel_version_current%
     %install_dir $installdir/usr/lib64/modules/%kernel_version_current%/extra/drivers/video
-    # zstd compress all .ko and install them to the video driver directory
+    # Install the .ko files uncompressed; compression happens after signing
     for module in $(find . -name '*.ko'); do
-        zstd -19 -T0 -c $module -o $installdir/%libdir%/modules/%kernel_version_current%/extra/drivers/video/$(basename $module).zst
+        %install_file $module -t $installdir/%libdir%/modules/%kernel_version_current%/extra/drivers/video
     done
     popd
 
@@ -84,7 +84,7 @@ install    : |
     %make modules_install PREFIX="%PREFIX%" DESTDIR="%installroot%" KERNEL_UNAME=%kernel_version_lts%
     %install_dir $installdir/usr/lib64/modules/%kernel_version_lts%/extra/drivers/video
     for module in $(find . -name '*.ko'); do
-        zstd -19 -T0 -c $module -o $installdir/%libdir%/modules/%kernel_version_lts%/extra/drivers/video/$(basename $module).zst
+        %install_file $module -t $installdir/%libdir%/modules/%kernel_version_lts%/extra/drivers/video
     done
     # Prepare modaliases from the LTS kernel
     sh -e $pkgfiles/nvidia_supported nvidia ${package} README.md kernel-open/nvidia/nv-kernel.o_binary > modalias
@@ -104,6 +104,23 @@ install    : |
     # Add modalias provides to appstream metainfo
     cat lts/modalias | cut -d" " -f2 | $pkgfiles/modalias-util.py $installdir/usr/share/metainfo/nvidia-open-current.metainfo.xml
     cat lts/modalias | cut -d" " -f2 | $pkgfiles/modalias-util.py $installdir/usr/share/metainfo/nvidia-open-lts.metainfo.xml
+
+    # Strip debug symbols first (before signing!)
+    find "$installdir" -type f -name '*.ko' -exec strip --strip-unneeded {} +
+
+    # Sign the stripped .ko modules
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        pushd "$installdir/usr/lib64/modules/"
+            find . -type f -name "*.ko" -print0 | while IFS= read -r -d '' file; do
+                /usr/src/linux-headers-%kernel_version_current%/scripts/sign-file \
+                    sha512 \
+                    "$pkgfiles/secureboot-keys/MOK.key" \
+                    "$pkgfiles/secureboot-keys/MOK.cer" \
+                    "${file}"
+                echo "Signed: ${file}"
+            done
+        popd
+    fi
 
     # Generate per-kernel initrd with embedded nvidia kernel drivers
     for i in current lts; do
@@ -128,15 +145,11 @@ install    : |
         find . -name "*.ko" -print -exec cp -v "{}" "${workdir}/init-$i/usr/lib64/modules/${_kernel}/extra/drivers/video" \;
         popd
 
-        # Strip the debug symbols (we can get them from the normal kernel modules).
         # Don't compress the kernel modules here so that the final archive is slightly smaller
-        find init-$i -name '*.ko' -exec strip --verbose --strip-unneeded {} \;
 
         # Create the initrd
         pushd init-$i
         find . | cpio --create --format='newc' | zstd -19 > $workdir/initrd-$i
-
-        # TODO Sign it
         popd
     done
 
@@ -147,6 +160,10 @@ install    : |
     kernel_lts=%kernel_version_lts%
     lts_string="${kernel_lts/.lts}"
     %install_file $workdir/initrd-lts $installdir/usr/lib64/kernel/initrd-com.solus-project.lts.$lts_string.nvidia
+
+    # Compress signed modules with zstd
+    # TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
+    find "$installdir" -type f -name '*.ko' -exec zstd -19 --rm {} +
 
     # Install license file
     %install_license current/COPYING

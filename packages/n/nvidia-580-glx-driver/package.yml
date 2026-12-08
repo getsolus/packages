@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : nvidia-580-glx-driver
 version    : 580.196.11
-release    : 35
+release    : 36
 source     :
     - https://us.download.nvidia.com/XFree86/Linux-x86_64/580.196.11/NVIDIA-Linux-x86_64-580.196.11.run : ffc99e852d31cc0d01d246a35374c8ff18035b4adb328ead4cd06ef878dac57e
 extract    : false
@@ -282,6 +282,23 @@ install    : |
     # Check for broken symlinks
     %symlink_check
 
+    # Strip debug symbols first (before signing!)
+    find "$installdir" -type f -name '*.ko' -exec strip --strip-unneeded {} +
+
+    # Sign the stripped .ko modules
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        pushd "$installdir/usr/lib64/modules/"
+            find . -type f -name "*.ko" -print0 | while IFS= read -r -d '' file; do
+                /usr/src/linux-headers-%kernel_version_current%/scripts/sign-file \
+                    sha512 \
+                    "$pkgfiles/secureboot-keys/MOK.key" \
+                    "$pkgfiles/secureboot-keys/MOK.cer" \
+                    "${file}"
+                echo "Signed: ${file}"
+            done
+        popd
+    fi
+
     # Generate per-kernel initrd with embedded nvidia kernel drivers
     for i in current lts; do
         if [[ ${i} == "current" ]]; then
@@ -304,15 +321,12 @@ install    : |
         find . -name "*.ko" -print -exec cp -v "{}" "${workdir}/init-$i/usr/lib64/modules/${_kernel}/extra/drivers/video" \;
         popd
 
-        # Strip the debug symbols (we can get them from the normal kernel modules).
         # Don't compress the kernel modules here so that the final archive is slightly smaller
-        find init-$i -name '*.ko' -exec strip --verbose --strip-unneeded {} \;
 
         # Create the initrd
         pushd init-$i
         find . | cpio --create --format='newc' | zstd -19 > $workdir/initrd-$i
 
-        # TODO Sign it
         popd
     done
 
@@ -331,5 +345,6 @@ install    : |
     popd
     install -D -m 00644 $workdir/initrd-firmware $installdir/usr/lib64/kernel/initrd.d/com.solus-project.nvidia-firmware
 
-    # Compress modules with zstd. TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
-    find "$installdir" -name '*.ko' -exec strip --strip-unneeded {} \; -exec zstd -19 {} \; -exec rm -v {} \;
+    # Compress signed modules with zstd
+    # TODO fix this so that we're able to capture the debug symbols (needs ypkg changes)
+    find "$installdir" -type f -name '*.ko' -exec zstd -19 --rm {} +

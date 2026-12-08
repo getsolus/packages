@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : linux-current
 version    : 7.3.8
-release    : 377
+release    : 378
 source     :
     - https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz : 92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec
 homepage   : https://www.kernel.org/
@@ -9,12 +9,15 @@ license    : GPL-2.0-only
 component  :
     - kernel.image
     - headers : kernel.devel
+    - ^linux-eac-gaming : system.boot
 summary    :
     - Linux kernel image and modules (current)
     - headers : Linux kernel headers (current)
+    - ^linux-eac-gaming : Boot configuration to support Easy Anti-Cheat v2 (CURRENTLY UNSUPPORTED)
 description:
     - The Linux kernel and modules, the core of the operating system
     - headers : Headers required for building out of tree kernel modules
+    - ^linux-eac-gaming : Boot configuration to support Easy Anti-Cheat v2 (CURRENTLY UNSUPPORTED)
 builddeps  :
     - pkgconfig(devmapper)
     - pkgconfig(libelf)
@@ -72,8 +75,18 @@ setup      : |
     extraVersion="-${release}.current"
     sed -e "s/^EXTRAVERSION =.*/EXTRAVERSION = $extraVersion/" -i Makefile
 
-    # Ensure config is valid
     install $pkgfiles/config .config
+
+    # Set module sig key if accessible & disallow user MOKs to sign kernels for EACv2
+    if [[ -e $pkgfiles/secureboot-keys/MOK.key ]]; then
+        cat $pkgfiles/secureboot-keys/MOK.key $pkgfiles/secureboot-keys/MOK.crt > $pkgfiles/signing_key.pem
+        ./scripts/config \
+            --set-str CONFIG_MODULE_SIG_KEY $pkgfiles/signing_key.pem \
+            -e SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN \
+            -d INTEGRITY_MACHINE_KEYRING
+    fi
+
+    # Ensure config is valid
     %make ARCH=x86_64 oldconfig
 
     # Zero stats so that we see how effective the caching is
@@ -100,7 +113,7 @@ install    : |
 
     # Install kernel modules, disable depmod + firmware install
     %install_dir $installdir/lib/modules/$kversion
-    %make ARCH=x86_64 INSTALL_MOD_PATH=$installdir/ modules_install KERNELRELEASE=$kversion mod-fw= DEPMOD=/bin/true
+    %make ARCH=x86_64 INSTALL_MOD_PATH=$installdir/ modules_install KERNELRELEASE=$kversion mod-fw= DEPMOD=/bin/true INSTALL_MOD_STRIP=1
 
     # Fix mods
     depmod -b $installdir/ $kversion -a
@@ -118,11 +131,9 @@ install    : |
     ln -sv $kernID.${version}-${release} $installdir/usr/lib64/kernel/current-vmlinux
     ln -sv initrd-$kernID.${version}-${release} $installdir/usr/lib64/kernel/current-initrd
 
-    # Strip the kernel modules for the initramfs. We can eke out some slight size improvements by keeping the modules
-    # uncompressed before we compress the entire initramfs.
+    # We can eke out some slight size improvements by keeping the modules uncompressed before we compress the entire initramfs.
     mkdir -p decompressed-modules/lib/modules/
     cp -ra --no-preserve=ownership $installdir/usr/lib64/modules/${kversion} decompressed-modules/lib/modules/
-    find "decompressed-modules" -name '*.ko' -print0 | xargs -0 -r -P "$(nproc)" -n 1 strip --strip-unneeded
 
     # We can make the initrd smaller by decompressing the firmware prior to compressing the entire initrd.
     mkdir -p usr/lib/firmware/
@@ -227,8 +238,12 @@ install    : |
 
     # Compress modules with zstd and strip them in the process
     # TODO remove this once the kernel module compression w/ dbginfo is fixed
-    find "$installdir/usr/lib64/modules" -name '*.ko' -exec strip --strip-debug {} \; -exec zstd {} \; -exec rm -v {} \;
+    find "$installdir/usr/lib64/modules" -name '*.ko' -exec zstd {} \; -exec rm -v {} \;
+
+    # cmdline.d overrides to satisfy EAC v2
+    %install_file ${pkgfiles}/eac-cmdline ${installdir}/usr/lib64/kernel/cmdline.d/50-eac.conf
 patterns   :
+    - ^linux-eac-gaming : /usr/lib64/kernel/cmdline.d/50-eac.conf
     - headers : /usr/src
 permanent  :
     - /lib64/modules
