@@ -1,46 +1,58 @@
-From 88058ad5b5d69980c6bfd4a1bcd06ab9fb2300e9 Mon Sep 17 00:00:00 2001
+From 5666a6e81ccac0a5ab236d0684d515d1812623c3 Mon Sep 17 00:00:00 2001
 From: Longwu Ou <xulongwu4@gmail.com>
 Date: Mon, 11 Oct 2021 23:43:20 -0400
-Subject: [PATCH 1/2] Add support for stateless configuration
+Subject: [PATCH] Add support for stateless configuration
 
+Fall back to a default config file shipped under
+/usr/share/nvidia-container-runtime/config.toml when no config file
+exists in the system location (/etc/nvidia-container-runtime/config.toml).
+An explicit --config flag or NVIDIA_CTK_CONFIG_FILE_PATH override still
+takes precedence and is required to exist.
+
+This allows distributions that ship their configuration statelessly to
+provide defaults without writing to /etc.
+
+Ported to v1.20.2: the hook now resolves its config path in
+getConfigFilePath(), and config/config.toml.rpm-yum (used by the
+original patch) no longer exists upstream.
 ---
- cmd/nvidia-container-runtime-hook/hook_config.go | 2 ++
- config/config.toml.rpm-yum                       | 7 +++++++
- 2 files changed, 9 insertions(+)
+ cmd/nvidia-container-runtime-hook/hook_config.go | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
 
-diff --git a/cmd/nvidia-container-toolkit/hook_config.go b/cmd/nvidia-container-toolkit/hook_config.go
-index 8d35cb1..f06b479 100644
+diff --git a/cmd/nvidia-container-runtime-hook/hook_config.go b/cmd/nvidia-container-runtime-hook/hook_config.go
+index e2234012..b441bbfa 100644
 --- a/cmd/nvidia-container-runtime-hook/hook_config.go
 +++ b/cmd/nvidia-container-runtime-hook/hook_config.go
-@@ -12,11 +12,13 @@ import (
- const (
- 	configPath = "/etc/nvidia-container-runtime/config.toml"
- 	driverPath = "/run/nvidia/driver"
-+	defaultconfigPath = "/usr/share/nvidia-container-runtime/config.toml"
+@@ -12,6 +12,11 @@ import (
+ 	"github.com/NVIDIA/nvidia-container-toolkit/internal/info"
  )
  
- var defaultPaths = [...]string{
- 	path.Join(driverPath, configPath),
- 	configPath,
-+	defaultconfigPath,
++// statelessConfigFilePath is the path to the default config file shipped by the
++// distribution for stateless configurations. It is only consulted if no config
++// file exists at the system path (see config.GetConfigFilePath).
++var statelessConfigFilePath = "/usr/share/nvidia-container-runtime/config.toml"
++
+ // hookConfig wraps the toolkit config.
+ // This allows for functions to be defined on the local type.
+ type hookConfig struct {
+@@ -42,7 +47,16 @@ func getConfigFilePath() (string, bool) {
+ 	if configFromEnvvar := os.Getenv(config.FilePathOverrideEnvVar); configFromEnvvar != "" {
+ 		return configFromEnvvar, true
+ 	}
+-	return config.GetConfigFilePath(), false
++
++	// Config files are layered: the system config file takes precedence and
++	// the stateless default config file is used if it does not exist.
++	configFilePath := config.GetConfigFilePath()
++	if _, err := os.Stat(configFilePath); os.IsNotExist(err) {
++		if _, err := os.Stat(statelessConfigFilePath); err == nil {
++			return statelessConfigFilePath, false
++		}
++	}
++	return configFilePath, false
  }
  
- // CLIConfig : options for nvidia-container-cli.
-diff --git a/config/config.toml.centos b/config/config.toml.centos
-index 24e8e7f..e952183 100644
---- a/config/config.toml.rpm-yum
-+++ b/config/config.toml.rpm-yum
-@@ -1,3 +1,10 @@
-+#
-+# nvidia-container-toolkit default configuration
-+#
-+# Do not make changes to this file. nvidia-container-toolkit is implemented in a stateless
-+# fashion on Solus, and will load files in a layered mechanism. If you wish to edit
-+# this configuration, copy to /etc/nvidia-container-runtime/.
-+
- disable-require = false
- #swarm-resource = "DOCKER_RESOURCE_GPU"
- #accept-nvidia-visible-devices-envvar-when-unprivileged = true
+ func getHookConfig() (*hookConfig, error) {
 -- 
-2.32.0
+2.43.0
 
