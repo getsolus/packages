@@ -1,0 +1,323 @@
+From 08b8f1ba21612ab01893a3c2225f1854ddc40942 Mon Sep 17 00:00:00 2001
+From: Kui-Feng Lee <thinker.li@gmail.com>
+Date: Wed, 2 Dec 2026 18:42:41 +0000
+Subject: [PATCH] Bug 2068426 - Cancel the GTK drag when the source drag
+ session ends early. r=stransky,gtk-reviewers,emilio
+
+nsDragSessionSource::EndDragSessionImpl() can run while the GTK drag it
+started is still in progress, e.g. when the front end calls
+endDragSession(). Cancel the GTK drag there, unless we already answered a
+drop on our own window with DropFinish(), in which case GTK ends the drag
+by itself.
+
+To do that on every backend, the session now keeps the GdkDragContext
+itself, and nsWindow no longer stores a copy. nsWindow::OnUnmap() and the
+Wayland popup code ask the session whether the window is the source of a
+running drag instead. mSourceWindow is still set on Wayland and XWayland
+only.
+
+Differential Revision: https://phabricator.services.mozilla.com/D334733
+Origin: https://github.com/mozilla-firefox/firefox/commit/08b8f1ba21612ab01893a3c2225f1854ddc40942
+Forwarded: not-needed
+Last-Update: 2026-12-08
+
+---
+ widget/gtk/nsDragService.cpp       |  1 +
+ widget/gtk/nsDragService.h         |  4 ++
+ widget/gtk/nsDragSessionSource.cpp | 90 ++++++++++++++++++++++--------
+ widget/gtk/nsDragSessionSource.h   | 15 +++++
+ widget/gtk/nsWindow.cpp            | 20 +++----
+ widget/gtk/nsWindow.h              |  5 +-
+ widget/gtk/nsWindowWaylandGtk.cpp  |  3 +-
+ 7 files changed, 99 insertions(+), 39 deletions(-)
+
+diff --git a/widget/gtk/nsDragService.cpp b/widget/gtk/nsDragService.cpp
+index f5ebb5554359a..f1891a3cac944 100644
+--- a/widget/gtk/nsDragService.cpp
++++ b/widget/gtk/nsDragService.cpp
+@@ -945,6 +945,7 @@ void nsDragSession::DispatchDropEvent() {
+ 
+   // Deliver message to OS
+   DropFinish(mCanDrop);
++  mGtkSourceEnding = true;
+ }
+ 
+ int nsDragSession::RunScheduledTaskCallback(void* aData) {
+diff --git a/widget/gtk/nsDragService.h b/widget/gtk/nsDragService.h
+index 7d8233c73280c..7e31d20041dcd 100644
+--- a/widget/gtk/nsDragService.h
++++ b/widget/gtk/nsDragService.h
+@@ -206,6 +206,10 @@ class nsDragSession : public nsBaseDragSession {
+ 
+   bool mDragTaskSourceFinished = false;
+ 
++  // GTK is ending our source drag on its own: set once we answered a drop on
++  // our window with DropFinish().
++  bool mGtkSourceEnding = false;
++
+   // Where the drag begins. We need to keep it open on Wayland.
+   RefPtr<nsWindow> mSourceWindow;
+ 
+diff --git a/widget/gtk/nsDragSessionSource.cpp b/widget/gtk/nsDragSessionSource.cpp
+index d270f2b1a3d84..88a0a28ec608d 100644
+--- a/widget/gtk/nsDragSessionSource.cpp
++++ b/widget/gtk/nsDragSessionSource.cpp
+@@ -384,34 +384,32 @@ nsresult nsDragSessionSource::InvokeDragSessionImpl(
+   GdkDragContext* context = gtk_drag_begin_with_coordinates(
+       mHiddenWidget, sourceList, action, 1,
+       existingEvent ? existingEvent : &fakeEvent, -1, -1);
++  gtk_target_list_unref(sourceList);
++  if (!context) {
++    LOGDRAGSERVICE("  gtk_drag_begin_with_coordinates() failed");
++    return NS_ERROR_FAILURE;
++  }
+ 
++  mSourceDragContext = context;
+   if (originGdkWindow) {
+     mSourceWindow = nsWindow::GetWindow(originGdkWindow);
+     if (mSourceWindow) {
+-      mSourceWindow->SetDragSource(context);
++      mSourceWindow->SetIsDragSource(true);
+     }
+   }
+ 
+   LOGDRAGSERVICE("  GdkDragContext [%p] nsWindow [%p]", context,
+                  mSourceWindow.get());
+ 
+-  nsresult rv;
+-  if (context) {
+-    sGrabWidget = gtk_window_group_get_current_grab(window_group);
+-    if (sGrabWidget) {
+-      g_object_ref(sGrabWidget);
+-      g_signal_connect(sGrabWidget, "event-after",
+-                       G_CALLBACK(OnSourceGrabEventAfter), this);
+-    }
+-    mEndDragPoint = LayoutDeviceIntPoint(-1, -1);
+-    rv = NS_OK;
+-  } else {
+-    rv = NS_ERROR_FAILURE;
++  sGrabWidget = gtk_window_group_get_current_grab(window_group);
++  if (sGrabWidget) {
++    g_object_ref(sGrabWidget);
++    g_signal_connect(sGrabWidget, "event-after",
++                     G_CALLBACK(OnSourceGrabEventAfter), this);
+   }
++  mEndDragPoint = LayoutDeviceIntPoint(-1, -1);
+ 
+-  gtk_target_list_unref(sourceList);
+-
+-  return rv;
++  return NS_OK;
+ }
+ 
+ nsresult nsDragSessionSource::EndDragSessionImpl(bool aDoneDrag,
+@@ -444,11 +442,58 @@ nsresult nsDragSessionSource::EndDragSessionImpl(bool aDoneDrag,
+ 
+   // We're done with the drag context.
+   if (mSourceWindow) {
+-    mSourceWindow->SetDragSource(nullptr);
++    mSourceWindow->SetIsDragSource(false);
+     mSourceWindow = nullptr;
+   }
+ 
+-  return nsDragSession::EndDragSessionImpl(aDoneDrag, aKeyModifiers);
++  nsresult rv = nsDragSession::EndDragSessionImpl(aDoneDrag, aKeyModifiers);
++
++  // Ending the session mid-drag must end the GTK drag too.
++  //
++  // This must come after the base class ended the session: gtk_drag_cancel()
++  // runs SourceEndDragSession() synchronously, which would otherwise take this
++  // for a user cancel and report that in dragend.
++  if (mGtkSourceEnding) {
++    mSourceDragContext = nullptr;
++  } else if (mSourceDragContext) {
++    LOGDRAGSERVICE("  GTK drag is still running, cancel it");
++    // Nothing may read the drag data once the session has ended, so release
++    // it before cancelling the GTK drag.
++    mSourceDataItems = nullptr;
++    CancelGtkDrag();
++  }
++
++  return rv;
++}
++
++void nsDragSessionSource::CancelGtkDrag() {
++  RefPtr<GdkDragContext> context = std::move(mSourceDragContext);
++  if (!context) {
++    return;
++  }
++  // TODO(bug 1979296): Remove the dlsym once we require GTK 3.16.
++  static auto sGtkDragCancel =
++      (void (*)(GdkDragContext*))dlsym(RTLD_DEFAULT, "gtk_drag_cancel");
++  if (sGtkDragCancel) {
++    sGtkDragCancel(context);
++  }
++}
++
++/* static */
++already_AddRefed<nsDragSessionSource> nsDragSessionSource::GetForSourceWindow(
++    nsWindow* aWindow) {
++  RefPtr<nsDragService> dragService = nsDragService::GetInstance();
++  if (!dragService) {
++    return nullptr;
++  }
++  // Every parent-process session of the GTK drag service is one of ours.
++  RefPtr<nsDragSessionSource> session = static_cast<nsDragSessionSource*>(
++      dragService->GetCurrentSession(aWindow));
++  if (!session || !session->mSourceDragContext ||
++      session->mSourceWindow != aWindow) {
++    return nullptr;
++  }
++  return session.forget();
+ }
+ 
+ void nsDragSessionSource::EndDragSessionMainThread() {
+@@ -487,12 +532,11 @@ void nsDragSessionSource::SourceEndDragSession(GdkDragContext* aContext,
+   LOGDRAGSERVICE("SourceEndDragSession(%p) result %s\n", aContext,
+                  kGtkDragResults[aResult]);
+ 
+-  // GTK drops its last reference right after drag-end, so reset ours now.
+-  //
+-  // Clearing only from EndDragSessionImpl is not enough (bug 2058661): that
+-  // runs from an async runnable, by which point the pointer already dangles.
++  // The GTK drag is over, so there is nothing left to cancel. Don't wait for
++  // EndDragSessionImpl(), which runs from an async runnable (bug 2058661).
++  mSourceDragContext = nullptr;
+   if (mSourceWindow) {
+-    mSourceWindow->SetDragSource(nullptr);
++    mSourceWindow->SetIsDragSource(false);
+   }
+ 
+   mSourceDataItems = nullptr;
+diff --git a/widget/gtk/nsDragSessionSource.h b/widget/gtk/nsDragSessionSource.h
+index de5d25793841a..3bdc62f15d558 100644
+--- a/widget/gtk/nsDragSessionSource.h
++++ b/widget/gtk/nsDragSessionSource.h
+@@ -5,6 +5,7 @@
+ #ifndef nsDragSessionSource_h_
+ #define nsDragSessionSource_h_
+ 
++#include "GRefPtr.h"
+ #include "nsDragService.h"
+ 
+ class nsICookieJarSettings;
+@@ -63,6 +64,18 @@ class nsDragSessionSource : public nsDragSession {
+   void MarkAsActive() { mActive = true; }
+   bool IsActive() const { return mActive; }
+ 
++  // The current drag session, if its GTK drag started from aWindow and is
++  // still running.
++  static already_AddRefed<nsDragSessionSource> GetForSourceWindow(
++      nsWindow* aWindow);
++  static bool IsSourceWindow(nsWindow* aWindow) {
++    return !!RefPtr<nsDragSessionSource>(GetForSourceWindow(aWindow));
++  }
++
++  // Cancel our GTK drag if it is still running. GTK reports the end through
++  // SourceEndDragSession() before this returns.
++  void CancelGtkDrag();
++
+  protected:
+   virtual ~nsDragSessionSource();
+ 
+@@ -80,6 +93,8 @@ class nsDragSessionSource : public nsDragSession {
+ 
+   // The source of our drags
+   GtkWidget* mHiddenWidget;
++  // The GTK drag we started, while it is running.
++  RefPtr<GdkDragContext> mSourceDragContext;
+   // Workaround for Bug 1979719. We consider D&D session running only after
+   // first "move" event on Wayland.
+   bool mActive = false;
+diff --git a/widget/gtk/nsWindow.cpp b/widget/gtk/nsWindow.cpp
+index aac3ef8b8964f..b409f6a63136e 100644
+--- a/widget/gtk/nsWindow.cpp
++++ b/widget/gtk/nsWindow.cpp
+@@ -921,7 +921,8 @@ void nsWindow::Show(bool aState) {
+ 
+ #ifdef MOZ_LOGGING
+   LOG("nsWindow::Show state %d frame %s\n", aState, GetFrameTag().get());
+-  if (!aState && mSourceDragContext && GdkIsWaylandDisplay()) {
++  if (!aState && GdkIsWaylandDisplay() &&
++      nsDragSessionSource::IsSourceWindow(this)) {
+     LOG("  closing Drag&Drop source window, D&D will be canceled!");
+   }
+ #endif
+@@ -7621,14 +7622,10 @@ void nsWindow::OnUnmap() {
+     mIsMapped = false;
+     mHasReceivedSizeAllocate = false;
+ 
+-    if (mSourceDragContext) {
+-      static auto sGtkDragCancel =
+-          (void (*)(GdkDragContext*))dlsym(RTLD_DEFAULT, "gtk_drag_cancel");
+-      if (sGtkDragCancel) {
+-        LOGDRAG("nsWindow::OnUnmap() Drag cancel");
+-        sGtkDragCancel(mSourceDragContext);
+-        mSourceDragContext = nullptr;
+-      }
++    if (RefPtr<nsDragSessionSource> dragSession =
++            nsDragSessionSource::GetForSourceWindow(this)) {
++      LOGDRAG("nsWindow::OnUnmap() Drag cancel");
++      dragSession->CancelGtkDrag();
+     }
+ 
+     // Reset scale for hidden windows
+@@ -7665,12 +7662,11 @@ void nsWindow::NotifyOcclusionState(OcclusionState aState) {
+   }
+ }
+ 
+-void nsWindow::SetDragSource(GdkDragContext* aSourceDragContext) {
+-  mSourceDragContext = aSourceDragContext;
++void nsWindow::SetIsDragSource(bool aIsDragSource) {
+   if (IsPopup() &&
+       (widget::GdkIsWaylandDisplay() || widget::IsXWaylandProtocol())) {
+     if (auto* menuPopupFrame = GetPopupFrame()) {
+-      menuPopupFrame->SetIsDragSource(!!aSourceDragContext);
++      menuPopupFrame->SetIsDragSource(aIsDragSource);
+     }
+   }
+ }
+diff --git a/widget/gtk/nsWindow.h b/widget/gtk/nsWindow.h
+index 9df2b5b19af2b..ba24882949301 100644
+--- a/widget/gtk/nsWindow.h
++++ b/widget/gtk/nsWindow.h
+@@ -400,7 +400,8 @@ class nsWindow : public nsIWidget {
+                          const LayoutDeviceIntPoint& aRefPoint, guint aTime);
+   static void UpdateDragStatus(GdkDragContext* aDragContext,
+                                nsIDragService* aDragService);
+-  void SetDragSource(GdkDragContext* aSourceDragContext);
++  // Keep a popup open while a GTK drag we started from it runs (Wayland).
++  void SetIsDragSource(bool aIsDragSource);
+ 
+   WidgetEventTime GetWidgetEventTime(guint32 aEventTime);
+   mozilla::TimeStamp GetEventTimeStamp(guint32 aEventTime);
+@@ -959,8 +960,6 @@ class nsWindow : public nsIWidget {
+   // XDG_ACTIVATION_TOKEN/DESKTOP_STARTUP_ID) env vars.
+   nsCString mWindowActivationTokenFromEnv;
+   mozilla::widget::WindowSurfaceProvider mSurfaceProvider;
+-  GdkDragContext* mSourceDragContext = nullptr;
+-  bool mSourceDragContextActive = false;
+   mozilla::Sides mResizableEdges{mozilla::SideBits::eAll};
+   // Running in kiosk mode and requested to stay on specified monitor.
+   // If monitor is removed minimize the window.
+diff --git a/widget/gtk/nsWindowWaylandGtk.cpp b/widget/gtk/nsWindowWaylandGtk.cpp
+index 8ac2ef4a865ae..4fd8f816e79fd 100644
+--- a/widget/gtk/nsWindowWaylandGtk.cpp
++++ b/widget/gtk/nsWindowWaylandGtk.cpp
+@@ -11,6 +11,7 @@
+ #include "mozilla/gfx/Logging.h"
+ #include "mozilla/webrender/WebRenderTypes.h"
+ #include "nsAppShell.h"
++#include "nsDragSessionSource.h"
+ #include "nsGtkKeyUtils.h"
+ #include "nsGtkUtils.h"
+ #include "nsMenuPopupFrame.h"
+@@ -1078,7 +1079,7 @@ void nsWindowWaylandPopupGtk::WaylandPopupHierarchyHideByLayout(
+   while (popup) {
+     // Don't check closed popups and drag source popups and tooltips.
+     if (!popup->mPopupClosed && popup->mPopupType != PopupType::Tooltip &&
+-        !popup->mSourceDragContext) {
++        !nsDragSessionSource::IsSourceWindow(popup)) {
+       if (!popup->IsPopupInLayoutPopupChain(aLayoutWidgetHierarchy,
+                                             /* aMustMatchParent */ false)) {
+         LOG("  hidding popup [%p]", popup);

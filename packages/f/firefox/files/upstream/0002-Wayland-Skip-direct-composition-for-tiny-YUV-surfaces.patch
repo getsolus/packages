@@ -1,0 +1,75 @@
+From 7b01f285cfdd45d1884a69a2da7aec7abbc2bc9e Mon Sep 17 00:00:00 2001
+From: Alan Liu <haoping.liu@amd.com>
+Date: Mon, 23 Nov 2026 09:31:06 +0000
+Subject: [PATCH] Bug 2091979 - [Linux] Don't use direct composition for YUV
+ surfaces smaller than 2x2 r=stransky,gtk-reviewers
+
+YUV 4:2:0 buffers with a width or height of 1 can't be imported by EGL
+(EGL_BAD_ALLOC with Mesa), so compositors fail the
+zwp_linux_buffer_params_v1 import and Firefox crashes on the protocol
+error. VideoOutput sends such a 1x1 black image when a disabled
+MediaStreamTrack is shown in a video element, e.g. when a video call
+turns the camera off.
+
+Add BufferSurface::HasValidYUVSize() and check it in
+SupportsDirectComposition(). BufferTextureHost calls it right after it
+creates the SHM surface and DMABUFTextureHostOGL calls it for dmabuf
+surfaces, so such frames fall back to regular WebRender compositing and
+the black frame is still shown.
+
+Differential Revision: https://phabricator.services.mozilla.com/D342518
+
+162 needs an explicit WidgetUtilsGtk.h include in BufferSurface.cpp for
+GdkIsWaylandDisplay() (in-tree path, the export name is mozilla/WidgetUtilsGtk.h).
+
+Origin: https://github.com/mozilla-firefox/firefox/commit/7b01f285cfdd45d1884a69a2da7aec7abbc2bc9e
+Forwarded: not-needed
+Last-Update: 2026-12-08
+
+---
+ widget/gtk/BufferSurface.cpp | 8 +++++++-
+ widget/gtk/BufferSurface.h   | 3 +++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/widget/gtk/BufferSurface.cpp b/widget/gtk/BufferSurface.cpp
+index caf62b90e5ef4..b703217d17e59 100644
+--- a/widget/gtk/BufferSurface.cpp
++++ b/widget/gtk/BufferSurface.cpp
+@@ -17,7 +17,8 @@
+ #include "GLContextEGL.h"
+ #include "GLContextProvider.h"
+ #include "ScopedGLHelpers.h"
+ #include "mozilla/widget/DMABufDevice.h"
++#include "WidgetUtilsGtk.h"
+ 
+ using namespace mozilla;
+ using namespace mozilla::widget;
+@@ -121,8 +121,13 @@ void BufferSurface::ReleaseTextures() {
+   mGL = nullptr;
+ }
+ 
++bool BufferSurface::HasValidYUVSize() const {
++  return GetSurfaceType() != SURFACE_YUV ||
++         (GetWidth() >= 2 && GetHeight() >= 2);
++}
++
+ bool BufferSurface::SupportsDirectComposition() {
+-  return GdkIsWaylandDisplay() &&
++  return GdkIsWaylandDisplay() && HasValidYUVSize() &&
+          GetGlobalDMABufFormats()->SupportsDirectComposition(GetFormat());
+ }
+ 
+diff --git a/widget/gtk/BufferSurface.h b/widget/gtk/BufferSurface.h
+index 4575bf940bc03..b2ebf1d148ba9 100644
+--- a/widget/gtk/BufferSurface.h
++++ b/widget/gtk/BufferSurface.h
+@@ -203,6 +203,9 @@ class BufferSurface {
+   bool CanRecycle() const { return mCanRecycle && mPID; }
+   void DisableRecycle() { mCanRecycle = false; }
+ 
++  // YUV 4:2:0 surfaces need at least 2x2 pixels to be imported by EGL and
++  // Wayland compositors, smaller ones can't be used for direct composition.
++  bool HasValidYUVSize() const;
+   bool SupportsDirectComposition();
+ 
+  protected:

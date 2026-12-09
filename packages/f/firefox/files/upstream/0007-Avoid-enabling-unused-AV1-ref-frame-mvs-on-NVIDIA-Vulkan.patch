@@ -1,0 +1,72 @@
+From dbe4d1b847367436e328db5201e17d1134fbc7bf Mon Sep 17 00:00:00 2001
+From: Zaggy1024 <Zaggy1024@gmail.com>
+Date: Mon, 7 Dec 2026 21:24:53 +0000
+Subject: [PATCH] Bug 2084563 - Avoid enabling unused AV1 ref frame mvs on
+ NVIDIA Vulkan. r=tboiko,media-playback-reviewers,stransky
+
+When an AV1 video with 8 or more tiles is decoded through Vulkan Video, and the sequence header indicates that ref frame motion vectors may be used in following frames, frames that don't use them would decode as copies of the last keyframe instead. To avoid this, reset enable_ref_frame_mvs before it is submitted to the API. This is gated to video_maintenance2, since it carries the sequence header info with every frame, allowing us to change the flag with every frame.
+
+Differential Revision: https://phabricator.services.mozilla.com/D349539
+Origin: https://github.com/mozilla-firefox/firefox/commit/dbe4d1b847367436e328db5201e17d1134fbc7bf
+Forwarded: not-needed
+Last-Update: 2026-12-08
+
+---
+ media/ffvpx/README_MOZILLA                        |  7 +++++++
+ media/ffvpx/libavcodec/vulkan_av1.c               |  5 +++++
+ .../nvidia-rewrite-enable-ref-frame-mvs.patch     | 15 +++++++++++++++
+ 3 files changed, 27 insertions(+)
+ create mode 100644 media/ffvpx/nvidia-rewrite-enable-ref-frame-mvs.patch
+
+diff --git a/media/ffvpx/README_MOZILLA b/media/ffvpx/README_MOZILLA
+index fd4abbe6fd6a5..a2bf979abeb30 100644
+--- a/media/ffvpx/README_MOZILLA
++++ b/media/ffvpx/README_MOZILLA
+@@ -241,3 +241,10 @@ Finally, apply the patches:
+   nasm cannot parse a relational operator inside parentheses until 2.15, and
+   our minimum supported nasm (used by the base-toolchains builds) is 2.14.02.
+   Drop this patch once that minimum is raised past 2.15.
++- nvidia-rewrite-enable-ref-frame-mvs.patch to clear enable_ref_frame_mvs in
++  the sequence headers sent with a frame when VK_KHR_video_maintenance2 is
++  available, if the frame doesn't use ref frame mvs, to avoid an NVIDIA driver
++  bug present up to at least version 620 that makes inter frames repeat their
++  prior keyframe when they use 8 or more tiles (bug 2084563). Without the
++  extension, the bug may still occur. This patch can be dropped or version-
++  capped once a driver fix ships.
+diff --git a/media/ffvpx/libavcodec/vulkan_av1.c b/media/ffvpx/libavcodec/vulkan_av1.c
+index 99bdac46e5886..c5b66861978be 100644
+--- a/media/ffvpx/libavcodec/vulkan_av1.c
++++ b/media/ffvpx/libavcodec/vulkan_av1.c
+@@ -610,6 +610,11 @@ static int vk_av1_end_frame(AVCodecContext *avctx)
+     if (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_2) {
+         vk_av1_params_fill(avctx, &av1_timing_info, &av1_color_config,
+                            &av1_sequence_header);
++        /* Workaround for bug 2084563 where enable_ref_frame_mvs without
++           use_ref_frame_mvs may cause inter frames to repeat keyframes. */
++        if (ctx->s.driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
++            !ap->std_pic_info.flags.use_ref_frame_mvs)
++            av1_sequence_header.flags.enable_ref_frame_mvs = 0;
+         av1_params = (VkVideoDecodeAV1InlineSessionParametersInfoKHR) {
+             .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR,
+             .pStdSequenceHeader = &av1_sequence_header,
+diff --git a/media/ffvpx/nvidia-rewrite-enable-ref-frame-mvs.patch b/media/ffvpx/nvidia-rewrite-enable-ref-frame-mvs.patch
+new file mode 100644
+index 0000000000000..2f3eadaa0f76c
+--- /dev/null
++++ b/media/ffvpx/nvidia-rewrite-enable-ref-frame-mvs.patch
+@@ -0,0 +1,15 @@
++diff --git a/media/ffvpx/libavcodec/vulkan_av1.c b/media/ffvpx/libavcodec/vulkan_av1.c
++--- a/media/ffvpx/libavcodec/vulkan_av1.c
+++++ b/media/ffvpx/libavcodec/vulkan_av1.c
++@@ -610,6 +610,11 @@ static int vk_av1_end_frame(AVCodecContext *avctx)
++     if (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_2) {
++         vk_av1_params_fill(avctx, &av1_timing_info, &av1_color_config,
++                            &av1_sequence_header);
+++        /* Workaround for bug 2084563 where enable_ref_frame_mvs without
+++           use_ref_frame_mvs may cause inter frames to repeat keyframes. */
+++        if (ctx->s.driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+++            !ap->std_pic_info.flags.use_ref_frame_mvs)
+++            av1_sequence_header.flags.enable_ref_frame_mvs = 0;
++         av1_params = (VkVideoDecodeAV1InlineSessionParametersInfoKHR) {
++             .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR,
++             .pStdSequenceHeader = &av1_sequence_header,

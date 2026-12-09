@@ -1,0 +1,402 @@
+From 7cf22478cebdace2c4b7017e4ab1a29abd781a3b Mon Sep 17 00:00:00 2001
+From: Kui-Feng Lee <thinker.li@gmail.com>
+Date: Wed, 2 Dec 2026 17:47:32 +0000
+Subject: [PATCH] Bug 2085635 - Connect to the GeoClue Manager interface
+ asynchronously. r=handyman,geoprovider-reviewers
+
+GeolocationService::StartDevice() calls GeoclueLocationProvider::Startup()
+on the parent main thread, and Init() calls it too to pick a provider.
+Startup() created the Manager proxy with g_dbus_proxy_new_for_bus_sync(),
+which D-Bus-activates GeoClue when it is not running. If the daemon never
+finishes starting, the main thread blocks until the activation fails or the
+D-Bus call times out (25 s). GeoClue exits when idle, and
+GCManagerOwnerNotify() then drops the Manager proxy, so the next
+StartDevice() can block again.
+
+Startup() now starts g_dbus_proxy_new_for_bus() and returns.
+ConnectManagerResponse() stores the proxy and continues a waiting Watch()
+with GetClient(), or reports an error so that the waiting Watch() falls
+back to MLS. After a failed attempt, Watch() uses MLS right away while the
+retry runs instead of waiting for another timeout. DeleteManager() cancels
+a creation still in flight.
+
+Every startup step can wait for the D-Bus timeout, so Watch() now arms the
+MLS fallback timer when startup begins instead of after Start succeeds, and
+MLSFallbackTimerFired() falls back whenever a request is waiting. Repeated
+Watch() calls don't restart a running timer. GetClient() arms it again
+after stopping an MLS fallback, so the rest of startup stays covered.
+
+GeolocationService::Init() no longer probes GeoClue to choose a provider;
+when GeoClue is unavailable, the provider's MLS fallback covers it. The
+linux_provider "geoclue" label is now set when the Manager connects.
+
+Differential Revision: https://phabricator.services.mozilla.com/D340210
+Origin: https://github.com/mozilla-firefox/firefox/commit/7cf22478cebdace2c4b7017e4ab1a29abd781a3b
+Forwarded: not-needed
+Last-Update: 2026-12-08
+
+---
+ dom/system/linux/GeoclueLocationProvider.cpp  | 131 +++++++++++++++---
+ .../gtest/TestGeoclueLocationProvider.cpp     |  90 ++++++++++++
+ dom/system/linux/gtest/moz.build              |   5 +-
+ .../geolocation/GeolocationService.cpp        |  17 +--
+ 4 files changed, 209 insertions(+), 34 deletions(-)
+ create mode 100644 dom/system/linux/gtest/TestGeoclueLocationProvider.cpp
+
+diff --git a/dom/system/linux/GeoclueLocationProvider.cpp b/dom/system/linux/GeoclueLocationProvider.cpp
+index 056293714dc25..fa55de7f9b183 100644
+--- a/dom/system/linux/GeoclueLocationProvider.cpp
++++ b/dom/system/linux/GeoclueLocationProvider.cpp
+@@ -110,6 +110,8 @@ class GCLocProviderPriv final : public nsIGeolocationProvider,
+   //   Uninit -> Initing: Transition after getting the very first Watch()
+   //   request
+   //                      or any such request while not having the client proxy.
++  //                      If the Manager proxy is still being created, the
++  //                      transition happens once it is connected.
+   //   Initing -> SettingAccuracyForStart: Transition after getting a successful
+   //                                       SetDesktopID response.
+   //   SettingAccuracyForStart -> Starting: Transition after getting a
+@@ -185,6 +187,10 @@ class GCLocProviderPriv final : public nsIGeolocationProvider,
+   MOZ_CAN_RUN_SCRIPT void DBusProxyError(const GError* aGError,
+                                          bool aResetManager = false);
+ 
++  MOZ_CAN_RUN_SCRIPT static void ConnectManagerResponse(GObject* aObject,
++                                                        GAsyncResult* aResult,
++                                                        gpointer aUserData);
++  void GetClient();
+   MOZ_CAN_RUN_SCRIPT static void GetClientResponse(GDBusProxy* aProxy,
+                                                    GAsyncResult* aResult,
+                                                    gpointer aUserData);
+@@ -248,6 +254,10 @@ class GCLocProviderPriv final : public nsIGeolocationProvider,
+   Accuracy mAccuracyWanted = Accuracy::Unset;
+   Accuracy mAccuracySet = Accuracy::Unset;
+   RefPtr<GDBusProxy> mProxyManager;
++  // Non-null while Startup() is creating mProxyManager.
++  RefPtr<GCancellable> mManagerCancellable;
++  // Whether the last attempt to connect to the Manager interface failed.
++  bool mManagerConnectFailed = false;
+   RefPtr<GDBusProxy> mProxyClient;
+   RefPtr<GCancellable> mCancellable;
+   nsCOMPtr<nsIGeolocationUpdate> mCallback;
+@@ -915,7 +925,7 @@ void GCLocProviderPriv::StopMLSFallbackTimer() {
+ void GCLocProviderPriv::MLSFallbackTimerFired() {
+   mMLSFallbackTimer = nullptr;
+ 
+-  if (mMLSFallback || mLastPosition || mClientState != ClientState::Started) {
++  if (mMLSFallback || mLastPosition || !mCallback) {
+     return;
+   }
+ 
+@@ -950,6 +960,11 @@ bool GCLocProviderPriv::InDBusStoppedCall() {
+ }
+ 
+ void GCLocProviderPriv::DeleteManager() {
++  if (mManagerCancellable) {
++    g_cancellable_cancel(mManagerCancellable);
++    mManagerCancellable = nullptr;
++  }
++
+   if (!mProxyManager) {
+     return;
+   }
+@@ -1019,43 +1034,84 @@ NS_IMPL_ISUPPORTS(GCLocProviderPriv, nsIGeolocationProvider)
+ //
+ 
+ /*
+- * The Startup() method should only succeed if Geoclue is available on D-Bus
+- * so it can be used for determining whether to continue with this geolocation
+- * provider in Geolocation.cpp
++ * Start connecting to the GeoClue Manager interface without blocking.
++ *
++ * Always succeeds; ConnectManagerResponse() finishes the connection.
++ * Connecting may D-Bus-activate GeoClue, which can take up to 25 s.
+  */
+ NS_IMETHODIMP
+ GCLocProviderPriv::Startup() {
+-  if (mProxyManager) {
++  if (mProxyManager || mManagerCancellable) {
+     return NS_OK;
+   }
+ 
+   MOZ_DIAGNOSTIC_ASSERT(mClientState == ClientState::Uninit,
+                         "Client in a initialized state but no manager");
+ 
+-  GUniquePtr<GError> error;
++  mManagerCancellable = dont_AddRef(g_cancellable_new());
+   nsAppShell::DBusConnectionCheck();
+-  mProxyManager = dont_AddRef(g_dbus_proxy_new_for_bus_sync(
++  g_dbus_proxy_new_for_bus(
+       G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, nullptr, kGeoclueBusName,
+-      kGCManagerPath, kGCManagerInterface, nullptr, getter_Transfers(error)));
+-  if (!mProxyManager) {
+-    GCL_LOG(Info, "Cannot connect to the Manager interface: %s\n",
+-            error->message);
+-    return NS_ERROR_FAILURE;
++      kGCManagerPath, kGCManagerInterface, mManagerCancellable,
++      reinterpret_cast<GAsyncReadyCallback>(ConnectManagerResponse), this);
++
++  return NS_OK;
++}
++
++/*
++ * Finish the Manager proxy creation started by Startup().
++ *
++ * On success, store the proxy and, if a Watch() is waiting, ask GeoClue for a
++ * client. On failure, or when nobody owns the GeoClue name, report an error
++ * so that a waiting Watch() falls back to MLS.
++ */
++void GCLocProviderPriv::ConnectManagerResponse(GObject* aObject,
++                                               GAsyncResult* aResult,
++                                               gpointer aUserData) {
++  GUniquePtr<GError> error;
++  RefPtr<GDBusProxy> proxyManager = dont_AddRef(
++      g_dbus_proxy_new_for_bus_finish(aResult, getter_Transfers(error)));
++  // if cancelled |self| might no longer be there
++  if (!proxyManager &&
++      g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
++    return;
+   }
+ 
+-  g_signal_connect(mProxyManager, "notify::g-name-owner",
+-                   G_CALLBACK(GCManagerOwnerNotify), this);
++  RefPtr self = static_cast<GCLocProviderPriv*>(aUserData);
++  self->mManagerCancellable = nullptr;
+ 
+-  GUniquePtr<gchar> managerOwner(g_dbus_proxy_get_name_owner(mProxyManager));
++  GUniquePtr<gchar> managerOwner;
++  if (!proxyManager) {
++    GCL_LOG(Info, "Cannot connect to the Manager interface: %s\n",
++            error->message);
++  } else {
++    managerOwner.reset(g_dbus_proxy_get_name_owner(proxyManager));
++    if (!managerOwner) {
++      GCL_LOG(Info, "The Manager interface has no owner\n");
++    }
++  }
+   if (!managerOwner) {
+-    GCL_LOG(Info, "The Manager interface has no owner\n");
+-    DeleteManager();
+-    return NS_ERROR_FAILURE;
++    self->mManagerConnectFailed = true;
++    // Watch() may have already fallen back to MLS; keep that one running.
++    if (!self->mMLSFallback) {
++      self->NotifyError(GeolocationPositionError_Binding::POSITION_UNAVAILABLE);
++    }
++    return;
+   }
+ 
++  self->mManagerConnectFailed = false;
++
++  g_signal_connect(proxyManager, "notify::g-name-owner",
++                   G_CALLBACK(GCManagerOwnerNotify), self.get());
++  self->mProxyManager = std::move(proxyManager);
+   GCL_LOG(Info, "Manager interface connected successfully\n");
++  glean::geolocation::linux_provider
++      .EnumGet(glean::geolocation::LinuxProviderLabel::eGeoclue)
++      .Set(true);
+ 
+-  return NS_OK;
++  if (self->mCallback && self->mClientState == ClientState::Uninit) {
++    self->GetClient();
++  }
+ }
+ 
+ void GCLocProviderPriv::WatchStart() {
+@@ -1087,12 +1143,47 @@ GCLocProviderPriv::Watch(nsIGeolocationUpdate* aCallback) {
+     return NS_OK;
+   }
+ 
++  // Fall back to MLS if startup is slow; don't restart a running timer.
++  if (!mMLSFallback && !mMLSFallbackTimer) {
++    StartMLSFallbackTimerIfNeeded();
++  }
++
++  if (mManagerCancellable) {
++    // ConnectManagerResponse() continues from here. If GeoClue failed last
++    // time, don't make the page wait for another D-Bus timeout: use MLS until
++    // GeoClue answers. GetClient() stops MLS if it does.
++    if (mManagerConnectFailed && !mMLSFallback) {
++      GCL_LOG(Debug, "watch request using MLS while retrying GeoClue");
++      return FallbackToMLS(MLSFallback::FallbackReason::Error);
++    }
++    GCL_LOG(Debug, "watch request waiting for the Manager interface");
++    return NS_OK;
++  }
++
+   if (!mProxyManager) {
+     GCL_LOG(Debug, "watch request falling back to MLS");
+     return FallbackToMLS(MLSFallback::FallbackReason::Error);
+   }
+ 
++  GetClient();
++  return NS_OK;
++}
++
++void GCLocProviderPriv::GetClient() {
++  MOZ_DIAGNOSTIC_ASSERT(mClientState == ClientState::Uninit,
++                        "Client in a wrong state");
++  MOZ_ASSERT(mProxyManager, "No Manager interface");
++
++  if (!mCancellable) {
++    mCancellable = dont_AddRef(g_cancellable_new());
++  }
++
+   StopMLSFallback();
++  // MLS may have taken over while the Manager was connecting, and the timer
++  // that started it is gone; keep the rest of startup covered.
++  if (!mMLSFallbackTimer) {
++    StartMLSFallbackTimerIfNeeded();
++  }
+ 
+   GCLP_SETSTATE(this, Initing);
+   nsAppShell::DBusConnectionCheck();
+@@ -1100,8 +1191,6 @@ GCLocProviderPriv::Watch(nsIGeolocationUpdate* aCallback) {
+                     -1, mCancellable,
+                     reinterpret_cast<GAsyncReadyCallback>(GetClientResponse),
+                     this);
+-
+-  return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+diff --git a/dom/system/linux/gtest/TestGeoclueLocationProvider.cpp b/dom/system/linux/gtest/TestGeoclueLocationProvider.cpp
+new file mode 100644
+index 0000000000000..86b27dece9390
+--- /dev/null
++++ b/dom/system/linux/gtest/TestGeoclueLocationProvider.cpp
+@@ -0,0 +1,90 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "GeoclueLocationProvider.h"
++#include "gtest/gtest.h"
++#include "mozilla/Preferences.h"
++#include "mozilla/RefPtr.h"
++#include "nsCOMPtr.h"
++#include "nsIGeolocationProvider.h"
++#include "nsITimer.h"
++#include "nsServiceManagerUtils.h"
++#include "nsString.h"
++#include "nsTArray.h"
++
++using namespace mozilla;
++using namespace mozilla::dom;
++
++namespace {
++
++constexpr char kTimeoutPref[] = "geo.provider.geoclue.mls_fallback_timeout_ms";
++
++class NullGeoclueUpdate final : public nsIGeolocationUpdate {
++ public:
++  NS_DECL_ISUPPORTS
++  NS_IMETHOD Update(nsIDOMGeoPosition*) override { return NS_OK; }
++  NS_IMETHOD NotifyError(uint16_t) override { return NS_OK; }
++
++ private:
++  ~NullGeoclueUpdate() = default;
++};
++
++NS_IMPL_ISUPPORTS(NullGeoclueUpdate, nsIGeolocationUpdate)
++
++// Return the armed GeoClue MLS fallback timers; the timer takes its name from
++// its nsINamed callback.
++nsTArray<RefPtr<nsITimer>> GetMLSFallbackTimers() {
++  nsTArray<RefPtr<nsITimer>> result;
++  nsCOMPtr<nsITimerManager> manager =
++      do_GetService("@mozilla.org/timer-manager;1");
++  if (!manager) {
++    return result;
++  }
++  nsTArray<RefPtr<nsITimer>> timers;
++  if (NS_FAILED(manager->GetTimers(timers))) {
++    return result;
++  }
++  for (const auto& timer : timers) {
++    nsAutoCString name;
++    if (NS_SUCCEEDED(timer->GetName(name)) &&
++        name.EqualsLiteral("MLSFallbackTimerFired")) {
++      result.AppendElement(timer);
++    }
++  }
++  return result;
++}
++
++}  // namespace
++
++// Watch() arms the MLS fallback timer as soon as startup begins, before the
++// Manager connection started by Startup() has answered. Repeated Watch()
++// calls keep the same timer instead of pushing the fallback out, and
++// Shutdown() cancels it.
++TEST(GeoclueLocationProvider, WatchArmsFallbackTimerWhileConnecting)
++{
++  ASSERT_EQ(0u, GetMLSFallbackTimers().Length());
++
++  RefPtr<GeoclueLocationProvider> provider = new GeoclueLocationProvider();
++  RefPtr<NullGeoclueUpdate> callback = new NullGeoclueUpdate();
++
++  ASSERT_EQ(NS_OK, Preferences::SetUint(kTimeoutPref, 5000));
++  ASSERT_EQ(NS_OK, provider->Startup());
++  ASSERT_EQ(NS_OK, provider->Watch(callback));
++  nsTArray<RefPtr<nsITimer>> armed = GetMLSFallbackTimers();
++  ASSERT_EQ(1u, armed.Length());
++
++  // GetTimers() returns copies, so tell a restarted timer apart by its delay:
++  // a restart would pick up the new pref value.
++  ASSERT_EQ(NS_OK, Preferences::SetUint(kTimeoutPref, 7000));
++  ASSERT_EQ(NS_OK, provider->Watch(callback));
++  nsTArray<RefPtr<nsITimer>> rearmed = GetMLSFallbackTimers();
++  ASSERT_EQ(1u, rearmed.Length());
++  uint32_t delay = 0;
++  ASSERT_EQ(NS_OK, rearmed[0]->GetDelay(&delay));
++  EXPECT_EQ(5000u, delay);
++
++  ASSERT_EQ(NS_OK, provider->Shutdown());
++  EXPECT_EQ(0u, GetMLSFallbackTimers().Length());
++  Preferences::ClearUser(kTimeoutPref);
++}
+diff --git a/dom/system/linux/gtest/moz.build b/dom/system/linux/gtest/moz.build
+index 16ca4997fd9df..7a73ecfea71f7 100644
+--- a/dom/system/linux/gtest/moz.build
++++ b/dom/system/linux/gtest/moz.build
+@@ -2,7 +2,10 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-UNIFIED_SOURCES += ["TestPortalLocationProvider.cpp"]
++UNIFIED_SOURCES += [
++    "TestGeoclueLocationProvider.cpp",
++    "TestPortalLocationProvider.cpp",
++]
+ 
+ LOCAL_INCLUDES += [
+     "/dom/geolocation",
+diff --git a/toolkit/components/geolocation/GeolocationService.cpp b/toolkit/components/geolocation/GeolocationService.cpp
+index 28f8b38e2fded..f7d7dbf2fed7e 100644
+--- a/toolkit/components/geolocation/GeolocationService.cpp
++++ b/toolkit/components/geolocation/GeolocationService.cpp
+@@ -92,19 +92,12 @@ nsresult GeolocationService::Init(bool aIsOverride) {
+   }
+ 
+   if (!mProvider && StaticPrefs::geo_provider_use_geoclue()) {
+-    nsCOMPtr<nsIGeolocationProvider> gcProvider = new GeoclueLocationProvider();
++    // Don't probe GeoClue here: connecting to it can D-Bus-activate the
++    // daemon and block the main thread until the D-Bus timeout. The provider
++    // connects asynchronously and falls back to MLS if GeoClue is missing.
++    mProvider = new GeoclueLocationProvider();
+     MOZ_LOG(gGeolocationLog, LogLevel::Debug,
+-            ("Checking GeoclueLocationProvider"));
+-    // The Startup() method will only succeed if Geoclue is available on D-Bus
+-    if (NS_SUCCEEDED(gcProvider->Startup())) {
+-      gcProvider->Shutdown();
+-      mProvider = std::move(gcProvider);
+-      MOZ_LOG(gGeolocationLog, LogLevel::Debug,
+-              ("Selected GeoclueLocationProvider"));
+-      glean::geolocation::linux_provider
+-          .EnumGet(glean::geolocation::LinuxProviderLabel::eGeoclue)
+-          .Set(true);
+-    }
++            ("Selected GeoclueLocationProvider"));
+   }
+ #  endif
+ #endif
