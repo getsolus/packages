@@ -3,3 +3,6 @@ This file is used to indicate primary maintainership for this package. A package
 - Jared Cervantes
   - Matrix: @jaredy89:matrix.org
   - Email: jared@jaredcervantes.com
+- Muhammad Alfi Syahrin
+  - Matrix: @alfisya:matrix.org
+  - Email: alfi@getsol.us
