@@ -23,6 +23,6 @@ fi
 ulimit -c 0
 
 # memory protection: prevent debugger attachment and memory reads
-export LD_PRELOAD=/usr/share/bitwarden-desktop/libprocess_isolation.so
+export LD_PRELOAD=/usr/lib64/bitwarden-desktop/libprocess_isolation.so
 
-exec /usr/share/bitwarden-desktop/bitwarden-desktop $BITWARDEN_FLAGS $@
+exec /usr/lib64/bitwarden-desktop/bitwarden $BITWARDEN_FLAGS $@

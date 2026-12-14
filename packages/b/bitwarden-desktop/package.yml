@@ -1,9 +1,9 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : bitwarden-desktop
-version    : 2026.11.0
-release    : 37
+version    : 2026.11.1
+release    : 38
 source     :
-    - https://github.com/bitwarden/clients/archive/refs/tags/desktop-v2026.11.0.tar.gz : 3063af17647e0b153421586d2be2667dad0a388c76e3d4277754e3282a114a2c
+    - https://github.com/bitwarden/clients/archive/refs/tags/desktop-v2026.11.1.tar.gz : 308b4720051ac5787fe2223afecb217c8b62055df39ea0b2fd9af5d6e45a9001
 homepage   : https://bitwarden.com/
 license    : GPL-3.0-only
 component  : security
@@ -25,11 +25,11 @@ builddeps  :
     - nodejs
     - rust
 setup      : |
-    %patch -p1 -i ${pkgfiles}/0001-Don-t-run-postinstall.patch
-    %patch -p1 -i ${pkgfiles}/messaging.patch
-    %patch -p1 -i ${pkgfiles}/native-messaging.patch
-    %patch -p1 -i ${pkgfiles}/nativelib.patch
-    %patch -p1 -i ${pkgfiles}/unnecessary-deps.patch
+    %patch -p1 -i ${pkgfiles}/patches/0001-Don-t-run-postinstall.patch
+    %patch -p1 -i ${pkgfiles}/patches/messaging.patch
+    %patch -p1 -i ${pkgfiles}/patches/native-messaging.patch
+    %patch -p1 -i ${pkgfiles}/patches/sourcemaps.patch
+    %patch -p1 -i ${pkgfiles}/patches/unnecessary-deps.patch
 
     npm ci
 
@@ -37,39 +37,47 @@ setup      : |
     %cargo_fetch
 build      : |
     cd apps/desktop
+
     pushd desktop_native
-    cargo rustc --frozen --release --package desktop_napi --lib --crate-type cdylib
-    cargo rustc --frozen --release --package desktop_proxy --bin desktop_proxy
-    cargo rustc --frozen --release --package process_isolation --lib --crate-type cdylib
-    mv -v target/release/libdesktop_napi.so napi/desktop_napi.node
+    %cargo_build \
+        --package desktop_napi \
+        --package desktop_proxy \
+        --package process_isolation
+
+    mv -v target/release/libdesktop_napi.so napi/desktop_napi.linux-x64-gnu.node
     popd
 
     npm run build
     npm run clean:dist
+
+    # Shrink bundle by deleting unnecessary files
     pushd build
     find -name '*.map' -type f -print -delete
     find -name '*package-lock.json' -type f -print -delete
     popd
+
     npm exec -c "electron-builder --linux --x64 --dir"
 install    : |
-    export bwdir=/usr/share/bitwarden-desktop
-    %install_dir ${installdir}/usr/bin
-    %install_dir ${installdir}/${bwdir}
+    bitwardendir=%libdir%/${package}
 
-    cp -R ${workdir}/apps/desktop/dist/linux-unpacked/* ${installdir}/${bwdir}/
+    %install_license LICENSE_GPL.txt
 
-    mv ${installdir}/${bwdir}/bitwarden ${installdir}/${bwdir}/bitwarden-desktop
-    %install_exe ${workdir}/apps/desktop/desktop_native/target/release/desktop_proxy ${installdir}/${bwdir}/desktop_proxy
-    %install_exe ${workdir}/apps/desktop/desktop_native/target/release/libprocess_isolation.so ${installdir}/${bwdir}/libprocess_isolation.so
+    %install_dir ${installdir}/${bitwardendir}
+
+    cp -a --no-preserve=ownership ${workdir}/apps/desktop/dist/linux-unpacked/* ${installdir}/${bitwardendir}/
+
     %install_exe ${pkgfiles}/bitwarden.sh ${installdir}/usr/bin/bitwarden-desktop
 
-    %install_file ${pkgfiles}/com.bitwarden.desktop.desktop ${installdir}/usr/share/applications/com.bitwarden.desktop.desktop
-    %install_file ${pkgfiles}/com.bitwarden.desktop.metainfo.xml ${installdir}/usr/share/metainfo/com.bitwarden.desktop.metainfo.xml
+    # desktop_proxy, libprocess_isolation
+    %install_exe -t ${installdir}/${bitwardendir} ${workdir}/apps/desktop/desktop_native/target/release/desktop_proxy
+    %install_exe -t ${installdir}/${bitwardendir} ${workdir}/apps/desktop/desktop_native/target/release/libprocess_isolation.so
+
+    %install_file -t ${installdir}/usr/share/applications ${pkgfiles}/com.bitwarden.desktop.desktop
+    %install_file -t ${installdir}/usr/share/metainfo ${pkgfiles}/com.bitwarden.desktop.metainfo.xml
 
     for i in 16 32 64 128 256 512 1024; do
         %install_file ${workdir}/apps/desktop/resources/icons/${i}x${i}.png ${installdir}/usr/share/icons/hicolor/${i}x${i}/apps/bitwarden.png
     done
 
-    chmod -c u+s ${installdir}/${bwdir}/chrome-sandbox
-
-    %install_license LICENSE_GPL.txt
+    # chrome-sandbox needs to be setuid
+    chmod -c u+s ${installdir}/${bitwardendir}/chrome-sandbox
