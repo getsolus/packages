@@ -1,9 +1,9 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : mailspring
-version    : 1.26.2
-release    : 59
+version    : 2.0.2
+release    : 60
 source     :
-    - git|https://github.com/Foundry376/Mailspring.git : 4de23b01338843c07615238d12de1931ff54680c
+    - git|https://github.com/Foundry376/Mailspring.git : 17058b9f49d43f914c4c327d1f1c3c400b5f92aa
 homepage   : https://getmailspring.com/
 license    : GPL-3.0-only
 component  : network.mail
@@ -16,49 +16,98 @@ builddeps  :
     - pkgconfig(atspi-2)
     - pkgconfig(cairo)
     - pkgconfig(gbm)
+    - pkgconfig(glib-2.0)
     - pkgconfig(gtk+-3.0)
+    - pkgconfig(icu-i18n)
+    - pkgconfig(icu-uc)
+    - pkgconfig(libcares)
+    - pkgconfig(libctemplate)
+    - pkgconfig(libcurl)
+    - pkgconfig(liblzma)
+    - pkgconfig(libsasl2)
+    - pkgconfig(libxml-2.0)
+    - pkgconfig(openssl)
     - pkgconfig(pango)
+    - pkgconfig(tidy)
+    - pkgconfig(uuid)
+    - pkgconfig(vulkan)
     - pkgconfig(xcomposite)
     - pkgconfig(xdamage)
     - pkgconfig(xfixes)
     - pkgconfig(xkbcommon)
     - pkgconfig(xrandr)
+    - pkgconfig(zlib)
+    - cmake
     - cups-devel
     - git
     - make
     - nodejs
+rundeps    :
+    - tidy-html5
 setup      : |
     # Disable the in-app update notification banner for distro packaging
     %patch -p1 -i $pkgfiles/0001-Disable-update-notifications.patch
 
-    # node 24 fix: Inject an npm override for 'yauzl' to fix the extract-zip deadlock
-    node -e "const fs = require('fs'); ['package.json', 'app/package.json'].forEach(file => { if(fs.existsSync(file)) { const pkg = JSON.parse(fs.readFileSync(file)); pkg.overrides = pkg.overrides || {}; pkg.overrides.yauzl = '^3.3.2'; fs.writeFileSync(file, JSON.stringify(pkg, null, 2)); } });"
-    
-    # This forces the download of mailsync.
-    # Since we are using a Git source, the postinstall.js will successfully read the submodule hash.
-    rm -rf mailsync
+    # Fail early if the submodule is missing, otherwise npm downloads a prebuilt mailsync
+    test -f mailsync/build.sh
 
     npm install
 build      : |
-    npm run build -- --skip-installers
+    # mailsync (the sync engine). Its libetpan and mailcore2 are modified upstream forks,
+    # so they are built here and linked in; nothing from them is installed.
+    deps="$workdir/mailsync/Vendor/deps"
+    (
+        cd mailsync/Vendor/libetpan
+        ./autogen.sh --prefix="$deps" --libdir="$deps/lib" --disable-shared --disable-db --with-pic
+        %make
+        %make install
+    )
+    export CPATH="$deps/include"
+    (
+        cd mailsync
+        %cmake -S Vendor/mailcore2 -B Vendor/mailcore2/build -DCMAKE_PREFIX_PATH="$deps"
+        BUILDDIR=Vendor/mailcore2/build
+        %cmake_build --target MailCore
+        unset BUILDDIR
+        %cmake -S . -DSTATIC_RUNTIME=OFF -DCMAKE_PREFIX_PATH="$deps"
+        %cmake_build --target mailsync
+    )
 
-    # Remove unneeded dependency on libsasldb to prevent runtime errors
-    rm -v app/dist/mailspring-linux-x64/resources/app.asar.unpacked/libsasldb.so* || true
+    # Put mailsync where the app packager expects it
+    %install_exe mailsync/solusBuildDir/mailsync app/mailsync
+    %install_dir app/icu-tzdata
+    cp mailsync/Vendor/icu-tzdata/*.res app/icu-tzdata/
+
+    npm run build -- --skip-installers
 install    : |
     # Install the main application files
     %install_dir $installdir/usr/share/mailspring
     cp -a app/dist/mailspring-linux-x64/* $installdir/usr/share/mailspring/
+    
+    # musl build of an npm dependency, unusable on Solus
+    rm -r $installdir/usr/share/mailspring/resources/app.asar.unpacked/node_modules/@reflink/reflink-linux-x64-musl
+    
+    # remove windows feature not needed on Linux
+    rm -r $installdir/usr/share/mailspring/resources/app.asar.unpacked/node_modules/windows-focus-assist/build/Release/obj.target
 
     # Create the executable symlink
     %install_dir $installdir/usr/bin
     ln -srv $installdir/usr/share/mailspring/mailspring $installdir/usr/bin/mailspring
 
-    # Install standard Linux desktop integration files
-    %install_file $pkgfiles/Mailspring.desktop $installdir/usr/share/applications/Mailspring.desktop
-    %install_file $pkgfiles/mailspring.metainfo.xml $installdir/usr/share/metainfo/mailspring.metainfo.xml
+    # Desktop entry and AppStream metadata, generated from upstream's templates
+    for f in Mailspring.desktop mailspring.metainfo.xml; do
+        sed -e 's/<%= productName %>/Mailspring/g' \
+            -e 's/<%= name %>/mailspring/g' \
+            -e 's/<%= desktopName %>/Mailspring.desktop/g' \
+            -e 's/<%= description %>/The best email app for people and teams at work/g' \
+            app/build/resources/linux/$f.in > $f
+    done
+    %install_file Mailspring.desktop $installdir/usr/share/applications/Mailspring.desktop
+    %install_file mailspring.metainfo.xml $installdir/usr/share/metainfo/mailspring.metainfo.xml
 
     # Install the application icons
     for i in 16 32 64 128 256 512; do
         %install_file app/build/resources/linux/icons/${i}.png $installdir/usr/share/icons/hicolor/${i}x${i}/apps/mailspring.png
     done
     %install_license LICENSE.md
+    %install_file mailsync/LICENSE.md $installdir/usr/share/licenses/mailspring/LICENSE-mailsync.md
