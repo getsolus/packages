@@ -1,0 +1,146 @@
+--- a/src/cups/rastertogutenprint.c
++++ b/src/cups/rastertogutenprint.c
+@@ -96,6 +96,8 @@
+   int			bottom_trim;
+   unsigned int		adjusted_width;
+   unsigned int		adjusted_height;
++  unsigned char		*row_buf;	/* Full-line raster buffer */
++  unsigned int		row_buf_size;	/* Size of row_buf in bytes */
+   stp_dimension_t	d_left;
+   stp_dimension_t	d_right;
+   stp_dimension_t	d_bottom;
+@@ -1321,6 +1323,8 @@
+   */
+ 
+   cups.page = 0;
++  cups.row_buf = NULL;
++  cups.row_buf_size = 0;
+ 
+   if (! suppress_messages)
+     fprintf(stderr, "DEBUG: Gutenprint: About to start printing loop.\n");
+@@ -1422,6 +1426,9 @@
+       fflush(stdout);
+       stp_vars_destroy(v);
+     }
++  if (cups.row_buf)
++    stp_free(cups.row_buf);
++  cups.row_buf_size = 0;
+   cupsRasterClose(cups.ras);
+   (void) times(&tms);
+   (void) gettimeofday(&t2, NULL);
+@@ -1539,21 +1546,6 @@
+  * 'Image_get_row()' - Get one row of the image.
+  */
+ 
+-static void
+-throwaway_data(int amount, cups_image_t *cups)
+-{
+-  unsigned char trash[4096];	/* Throwaway */
+-  int block_count = amount / 4096;
+-  int leftover = amount % 4096;
+-  while (block_count > 0)
+-    {
+-      cupsRasterReadPixels(cups->ras, trash, 4096);
+-      block_count--;
+-    }
+-  if (leftover)
+-    cupsRasterReadPixels(cups->ras, trash, leftover);
+-}
+-
+ static stp_image_status_t
+ Image_get_row(stp_image_t   *image,	/* I - Image */
+ 	      unsigned char *data,	/* O - Row */
+@@ -1563,12 +1555,11 @@
+   cups_image_t	*cups;			/* CUPS image */
+   int		i;			/* Looping var */
+   int 		bytes_per_line;
+-  int		margin;
+   stp_image_status_t tmp_image_status = Image_status;
+   unsigned char *orig = data;           /* Temporary pointer */
+   static int warned = 0;                /* Error warning printed? */
+   int new_percent;
+-  int left_margin, right_margin;
++  int left_margin;
+   (void)byte_limit;
+ 
+   if ((cups = (cups_image_t *)(image->rep)) == NULL)
+@@ -1584,34 +1575,58 @@
+ 
+   left_margin = ((cups->left_trim * cups->header.cupsBitsPerPixel) + CHAR_BIT - 1) /
+     CHAR_BIT;
+-  right_margin = ((cups->right_trim * cups->header.cupsBitsPerPixel) + CHAR_BIT - 1) /
+-    CHAR_BIT;
+-  margin = cups->header.cupsBytesPerLine - left_margin - bytes_per_line -
+-    right_margin;
+ 
+   if (cups->row < cups->header.cupsHeight)
+   {
+     if (! suppress_messages && ! suppress_verbose_messages)
+       fprintf(stderr, "DEBUG2: Gutenprint: Reading %d %d\n",
+ 	      bytes_per_line, cups->row);
+-    while (cups->row <= (unsigned int)row && cups->row < cups->header.cupsHeight)
++
++   /*
++    * libcups 2.4.21 and later only accept reads of exactly one full
++    * raster line (cupsBytesPerLine).  Read each line into a scratch
++    * buffer and slice out the printed part between the (unprinted)
++    * left and right margins locally.
++    */
++    if (! cups->row_buf ||
++	cups->row_buf_size != cups->header.cupsBytesPerLine)
++      {
++	if (cups->row_buf)
++	  stp_free(cups->row_buf);
++	cups->row_buf_size = cups->header.cupsBytesPerLine;
++	cups->row_buf = cups->row_buf_size ?
++	  stp_malloc(cups->row_buf_size) : NULL;
++      }
++    if (cups->row_buf)
++      while (cups->row <= (unsigned int)row &&
++	     cups->row < cups->header.cupsHeight)
++	{
++	  if (cupsRasterReadPixels(cups->ras, cups->row_buf,
++				   cups->header.cupsBytesPerLine) !=
++	      cups->header.cupsBytesPerLine)
++	    {
++	      stp_i18n_printf(po, _("ERROR: Gutenprint: Unable to read raster "
++				    "line %u!\n"), cups->row);
++	      Image_status = STP_IMAGE_STATUS_ABORT;
++	      return STP_IMAGE_STATUS_ABORT;
++	    }
++	  cups->row ++;
++	  if (cups->row > (unsigned int)row)
++	    {
++	      int linesize = bytes_per_line;	/* Bytes to copy */
++
++	      if (left_margin + linesize > (int) cups->header.cupsBytesPerLine)
++		linesize = (int) cups->header.cupsBytesPerLine - left_margin;
++	      if (linesize > 0)
++		memcpy(data, cups->row_buf + left_margin, linesize);
++	    }
++	}
++    else
+       {
+-	if (left_margin > 0)
+-	  {
+-	    if (! suppress_messages && ! suppress_verbose_messages)
+-	      fprintf(stderr, "DEBUG2: Gutenprint: Tossing left %d (%d)\n",
+-		      left_margin, cups->left_trim);
+-	    throwaway_data(left_margin, cups);
+-	  }
+-	cupsRasterReadPixels(cups->ras, data, bytes_per_line);
+-	cups->row ++;
+-	if (margin + right_margin > 0)
+-	  {
+-	    if (! suppress_messages && ! suppress_verbose_messages)
+-	      fprintf(stderr, "DEBUG2: Gutenprint: Tossing right %d (%d) + %d\n",
+-		      right_margin, cups->right_trim, margin);
+-	    throwaway_data(margin + right_margin, cups);
+-	  }
++	stp_i18n_printf(po, _("ERROR: Gutenprint: Unable to allocate raster "
++			      "line buffer!\n"));
++	Image_status = STP_IMAGE_STATUS_ABORT;
++	return STP_IMAGE_STATUS_ABORT;
+       }
+   }
+   else
