@@ -1,0 +1,177 @@
+From 8bd9f0d7225efb60d317a33f5636be462d321449 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?N=C3=ADcolas=20F=2E=20R=2E=20A=2E=20Prado?=
+ <nfraprado@collabora.com>
+Date: Tue, 24 Nov 2026 19:03:28 +0100
+Subject: [PATCH 26/47] [FROM-ML] drm/colorop: Introduce colorop helpers for
+ crtc
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Introduce colorop helper counterparts for post-blend color pipelines
+that take a CRTC instead of a plane.
+
+Signed-off-by: Nícolas F. R. A. Prado <nfraprado@collabora.com>
+Co-developed-by: Ariel D'Alessandro <ariel.dalessandro@collabora.com>
+Signed-off-by: Ariel D'Alessandro <ariel.dalessandro@collabora.com>
+Reviewed-by: Louis Chauvet <louis.chauvet@bootlin.com>
+Reviewed-by: Harry Wentland <harry.wentland@amd.com>
+Signed-off-by: Melissa Wen <mwen@igalia.com>
+Link: https://patch.msgid.link/20261124181652.1333986-12-mwen@igalia.com
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/drm_colorop.c | 81 +++++++++++++++++++++++++++++++++++
+ include/drm/drm_colorop.h     | 14 ++++++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/drivers/gpu/drm/drm_colorop.c b/drivers/gpu/drm/drm_colorop.c
+index baef70460da9..2f62050524b2 100644
+--- a/drivers/gpu/drm/drm_colorop.c
++++ b/drivers/gpu/drm/drm_colorop.c
+@@ -185,6 +185,21 @@ static int drm_plane_colorop_init(struct drm_device *dev,
+ 	return ret;
+ }
+ 
++static int drm_crtc_colorop_init(struct drm_device *dev,
++				 struct drm_colorop *colorop,
++				 struct drm_crtc *crtc,
++				 const struct drm_colorop_funcs *funcs,
++				 enum drm_colorop_type type, uint32_t flags)
++{
++	int ret;
++
++	ret = drm_common_colorop_init(dev, colorop, funcs, type, flags);
++
++	colorop->crtc = crtc;
++
++	return ret;
++}
++
+ /**
+  * drm_colorop_cleanup - Cleanup a drm_colorop object in color_pipeline
+  *
+@@ -313,6 +328,26 @@ int drm_plane_colorop_curve_1d_init(struct drm_device *dev,
+ }
+ EXPORT_SYMBOL(drm_plane_colorop_curve_1d_init);
+ 
++int drm_crtc_colorop_curve_1d_init(struct drm_device *dev,
++				   struct drm_colorop *colorop,
++				   struct drm_crtc *crtc,
++				   const struct drm_colorop_funcs *funcs,
++				   u64 supported_tfs, uint32_t flags)
++{
++	int ret;
++
++	ret = drm_colorop_has_supported_tf(dev, &crtc->base, crtc->name, supported_tfs);
++	if (ret)
++		return ret;
++
++	ret = drm_crtc_colorop_init(dev, colorop, crtc, funcs, DRM_COLOROP_1D_CURVE, flags);
++	if (ret)
++		return ret;
++
++	return drm_common_colorop_curve_1d_init(dev, colorop, supported_tfs, flags);
++}
++EXPORT_SYMBOL(drm_crtc_colorop_curve_1d_init);
++
+ static int drm_colorop_create_data_prop(struct drm_device *dev, struct drm_colorop *colorop)
+ {
+ 	struct drm_property *prop;
+@@ -402,6 +437,37 @@ drm_plane_colorop_curve_1d_lut_init(struct drm_device *dev,
+ }
+ EXPORT_SYMBOL(drm_plane_colorop_curve_1d_lut_init);
+ 
++/**
++ * drm_crtc_colorop_curve_1d_lut_init - Initialize a DRM_COLOROP_1D_LUT
++ *
++ * @dev: DRM device
++ * @colorop: The drm_colorop object to initialize
++ * @crtc: The associated drm_crtc
++ * @lut_size: LUT size supported by driver
++ * @interpolation: 1D LUT interpolation type
++ * @flags: bitmask of misc, see DRM_COLOROP_FLAG_* defines.
++ * @return zero on success, -E value on failure
++ */
++int
++drm_crtc_colorop_curve_1d_lut_init(struct drm_device *dev,
++				   struct drm_colorop *colorop,
++				   struct drm_crtc *crtc,
++				   const struct drm_colorop_funcs *funcs,
++				   uint32_t lut_size,
++				   enum drm_colorop_lut1d_interpolation_type interpolation,
++				   uint32_t flags)
++{
++	int ret;
++
++	ret = drm_crtc_colorop_init(dev, colorop, crtc, funcs, DRM_COLOROP_1D_LUT, flags);
++	if (ret)
++		return ret;
++
++	return drm_common_colorop_curve_1d_lut_init(dev, colorop, lut_size,
++						    interpolation, flags);
++}
++EXPORT_SYMBOL(drm_crtc_colorop_curve_1d_lut_init);
++
+ static int drm_common_colorop_ctm_3x4_init(struct drm_device *dev,
+ 					   struct drm_colorop *colorop,
+ 					   uint32_t flags)
+@@ -433,6 +499,21 @@ int drm_plane_colorop_ctm_3x4_init(struct drm_device *dev,
+ }
+ EXPORT_SYMBOL(drm_plane_colorop_ctm_3x4_init);
+ 
++int drm_crtc_colorop_ctm_3x4_init(struct drm_device *dev, struct drm_colorop *colorop,
++				  struct drm_crtc *crtc,
++				  const struct drm_colorop_funcs *funcs,
++				  uint32_t flags)
++{
++	int ret;
++
++	ret = drm_crtc_colorop_init(dev, colorop, crtc, funcs, DRM_COLOROP_CTM_3X4, flags);
++	if (ret)
++		return ret;
++
++	return drm_common_colorop_ctm_3x4_init(dev, colorop, flags);
++}
++EXPORT_SYMBOL(drm_crtc_colorop_ctm_3x4_init);
++
+ /**
+  * drm_plane_colorop_mult_init - Initialize a DRM_COLOROP_MULTIPLIER
+  *
+diff --git a/include/drm/drm_colorop.h b/include/drm/drm_colorop.h
+index 3a71cecd8273..657a8cff1227 100644
+--- a/include/drm/drm_colorop.h
++++ b/include/drm/drm_colorop.h
+@@ -535,6 +535,13 @@ static inline struct drm_colorop *drm_colorop_find(struct drm_device *dev,
+ void drm_colorop_pipeline_destroy(struct drm_device *dev);
+ void drm_colorop_cleanup(struct drm_colorop *colorop);
+ 
++int drm_crtc_colorop_curve_1d_lut_init(struct drm_device *dev, struct drm_colorop *colorop,
++				       struct drm_crtc *crtc,
++				       const struct drm_colorop_funcs *funcs,
++				       uint32_t lut_size,
++				       enum drm_colorop_lut1d_interpolation_type interpolation,
++				       uint32_t flags);
++
+ int drm_plane_colorop_curve_1d_init(struct drm_device *dev, struct drm_colorop *colorop,
+ 				    struct drm_plane *plane, const struct drm_colorop_funcs *funcs,
+ 				    u64 supported_tfs, uint32_t flags);
+@@ -544,9 +551,16 @@ int drm_plane_colorop_curve_1d_lut_init(struct drm_device *dev, struct drm_color
+ 					uint32_t lut_size,
+ 					enum drm_colorop_lut1d_interpolation_type interpolation,
+ 					uint32_t flags);
++int drm_crtc_colorop_curve_1d_init(struct drm_device *dev, struct drm_colorop *colorop,
++				   struct drm_crtc *crtc,
++				   const struct drm_colorop_funcs *funcs,
++				   u64 supported_tfs, uint32_t flags);
++
+ int drm_plane_colorop_ctm_3x4_init(struct drm_device *dev, struct drm_colorop *colorop,
+ 				   struct drm_plane *plane, const struct drm_colorop_funcs *funcs,
+ 				   uint32_t flags);
++int drm_crtc_colorop_ctm_3x4_init(struct drm_device *dev, struct drm_colorop *colorop,
++				   struct drm_crtc *crtc, const struct drm_colorop_funcs *funcs, uint32_t flags);
+ int drm_plane_colorop_mult_init(struct drm_device *dev, struct drm_colorop *colorop,
+ 				struct drm_plane *plane, const struct drm_colorop_funcs *funcs,
+ 				uint32_t flags);
+-- 
+2.56.1
+

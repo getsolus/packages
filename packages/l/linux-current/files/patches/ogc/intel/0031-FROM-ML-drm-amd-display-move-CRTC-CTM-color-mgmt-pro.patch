@@ -1,0 +1,113 @@
+From 50f7127340bbfb00bad39a9cbe364c0e0401fbe8 Mon Sep 17 00:00:00 2001
+From: Melissa Wen <mwen@igalia.com>
+Date: Tue, 24 Nov 2026 19:03:33 +0100
+Subject: [PATCH 31/47] [FROM-ML] drm/amd/display: move CRTC CTM color mgmt
+ prop to check helper
+
+Move legacy CRTC CTM color mgmt handlers to AMD atomic check helper to
+centralize legacy properties in a single place, so that we can reuse the
+callers to these helpers for colorop setup.
+
+Signed-off-by: Melissa Wen <mwen@igalia.com>
+Link: https://patch.msgid.link/20261124181652.1333986-17-mwen@igalia.com
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ .../amd/display/amdgpu_dm/amdgpu_dm_color.c   | 66 +++++++++----------
+ 1 file changed, 32 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
+index ebb05a20aa0c..220194df84c1 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
+@@ -1265,6 +1265,7 @@ int amdgpu_dm_check_crtc_color_mgmt(struct dm_crtc_state *crtc,
+ 	uint32_t degamma_size, regamma_size;
+ 	bool has_regamma, has_degamma;
+ 	enum dc_transfer_func_predefined tf = TRANSFER_FUNCTION_LINEAR;
++	struct drm_color_ctm *ctm = NULL;
+ 	bool is_legacy;
+ 	int r;
+ 
+@@ -1334,10 +1335,38 @@ int amdgpu_dm_check_crtc_color_mgmt(struct dm_crtc_state *crtc,
+ 	 * have to place the CTM in the OCSC in that case.
+ 	 */
+ 	crtc->cm_has_degamma = has_degamma;
+-	if (check_only)
++	if (check_only) {
+ 		kvfree(out_tf);
++		return r;
++	}
++
++	if (r)
++		return r;
++
++	/* Setup CRTC CTM. */
++	if (crtc->base.ctm) {
++		ctm = (struct drm_color_ctm *)crtc->base.ctm->data;
+ 
+-	return r;
++		/*
++		 * Gamut remapping must be used for gamma correction
++		 * since it comes before the regamma correction.
++		 *
++		 * OCSC could be used for gamma correction, but we'd need to
++		 * blend the adjustments together with the required output
++		 * conversion matrix - so just use the gamut remap block
++		 * for now.
++		 */
++		__drm_ctm_to_dc_matrix(ctm, stream->gamut_remap_matrix.matrix);
++
++		stream->gamut_remap_matrix.enable_remap = true;
++		stream->csc_color_matrix.enable_adjustment = false;
++	} else {
++		/* Bypass CTM. */
++		stream->gamut_remap_matrix.enable_remap = false;
++		stream->csc_color_matrix.enable_adjustment = false;
++	}
++
++	return 0;
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_check_crtc_color_mgmt);
+ 
+@@ -1365,38 +1394,7 @@ EXPORT_IF_KUNIT(amdgpu_dm_check_crtc_color_mgmt);
+  */
+ int amdgpu_dm_update_crtc_color_mgmt(struct dm_crtc_state *crtc)
+ {
+-	struct dc_stream_state *stream = crtc->stream;
+-	struct drm_color_ctm *ctm = NULL;
+-	int ret;
+-
+-	ret = amdgpu_dm_check_crtc_color_mgmt(crtc, false);
+-	if (ret)
+-		return ret;
+-
+-	/* Setup CRTC CTM. */
+-	if (crtc->base.ctm) {
+-		ctm = (struct drm_color_ctm *)crtc->base.ctm->data;
+-
+-		/*
+-		 * Gamut remapping must be used for gamma correction
+-		 * since it comes before the regamma correction.
+-		 *
+-		 * OCSC could be used for gamma correction, but we'd need to
+-		 * blend the adjustments together with the required output
+-		 * conversion matrix - so just use the gamut remap block
+-		 * for now.
+-		 */
+-		__drm_ctm_to_dc_matrix(ctm, stream->gamut_remap_matrix.matrix);
+-
+-		stream->gamut_remap_matrix.enable_remap = true;
+-		stream->csc_color_matrix.enable_adjustment = false;
+-	} else {
+-		/* Bypass CTM. */
+-		stream->gamut_remap_matrix.enable_remap = false;
+-		stream->csc_color_matrix.enable_adjustment = false;
+-	}
+-
+-	return 0;
++	return amdgpu_dm_check_crtc_color_mgmt(crtc, false);
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_update_crtc_color_mgmt);
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,148 @@
+From 5d058b69346b61b8b62496b2b0e889018127782a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?N=C3=ADcolas=20F=2E=20R=2E=20A=2E=20Prado?=
+ <nfraprado@collabora.com>
+Date: Tue, 24 Nov 2026 19:03:22 +0100
+Subject: [PATCH 20/47] [FROM-ML] drm: Factor out common color_pipeline
+ property initialization code
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In preparation for sharing the initialization code for the color
+pipeline property between pre-blend (plane) and post-blend (crtc) color
+pipelines, factor out the common initialization to a separate function.
+
+Signed-off-by: Nícolas F. R. A. Prado <nfraprado@collabora.com>
+Co-developed-by: Ariel D'Alessandro <ariel.dalessandro@collabora.com>
+Signed-off-by: Ariel D'Alessandro <ariel.dalessandro@collabora.com>
+Reviewed-by: Louis Chauvet <louis.chauvet@bootlin.com>
+Signed-off-by: Melissa Wen <mwen@igalia.com>
+Link: https://patch.msgid.link/20261124181652.1333986-6-mwen@igalia.com
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/drm_plane.c    | 34 ++++----------------------
+ drivers/gpu/drm/drm_property.c | 44 ++++++++++++++++++++++++++++++++++
+ include/drm/drm_property.h     |  5 ++++
+ 3 files changed, 53 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_plane.c b/drivers/gpu/drm/drm_plane.c
+index 46adef2a30c0..e7f388817b66 100644
+--- a/drivers/gpu/drm/drm_plane.c
++++ b/drivers/gpu/drm/drm_plane.c
+@@ -1839,41 +1839,15 @@ int drm_plane_create_color_pipeline_property(struct drm_plane *plane,
+ 					     const struct drm_prop_enum_list *pipelines,
+ 					     int num_pipelines)
+ {
+-	struct drm_prop_enum_list *all_pipelines;
+ 	struct drm_property *prop;
+-	int len = 0;
+-	int i;
+-
+-	all_pipelines = kzalloc_objs(*all_pipelines, num_pipelines + 1);
+-
+-	if (!all_pipelines) {
+-		drm_err(plane->dev, "failed to allocate color pipeline\n");
+-		return -ENOMEM;
+-	}
+-
+-	/* Create default Bypass color pipeline */
+-	all_pipelines[len].type = 0;
+-	all_pipelines[len].name = "Bypass";
+-	len++;
+ 
+-	/* Add all other color pipelines */
+-	for (i = 0; i < num_pipelines; i++, len++) {
+-		all_pipelines[len].type = pipelines[i].type;
+-		all_pipelines[len].name = pipelines[i].name;
+-	}
+-
+-	prop = drm_property_create_enum(plane->dev, DRM_MODE_PROP_ATOMIC,
+-					"COLOR_PIPELINE",
+-					all_pipelines, len);
+-	if (!prop) {
+-		kfree(all_pipelines);
+-		return -ENOMEM;
+-	}
++	prop = drm_property_create_color_pipeline(plane->dev, &plane->base,
++						  pipelines, num_pipelines);
++	if (IS_ERR(prop))
++		return PTR_ERR(prop);
+ 
+-	drm_object_attach_property(&plane->base, prop, 0);
+ 	plane->color_pipeline_property = prop;
+ 
+-	kfree(all_pipelines);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(drm_plane_create_color_pipeline_property);
+diff --git a/drivers/gpu/drm/drm_property.c b/drivers/gpu/drm/drm_property.c
+index f38f2c5437e6..ff606f31eb4b 100644
+--- a/drivers/gpu/drm/drm_property.c
++++ b/drivers/gpu/drm/drm_property.c
+@@ -1008,3 +1008,47 @@ void drm_property_change_valid_put(struct drm_property *property,
+ 	} else if (drm_property_type_is(property, DRM_MODE_PROP_BLOB))
+ 		drm_property_blob_put(obj_to_blob(ref));
+ }
++
++struct drm_property *
++drm_property_create_color_pipeline(struct drm_device *dev, struct drm_mode_object *obj,
++				   const struct drm_prop_enum_list *pipelines,
++				   int num_pipelines)
++{
++	struct drm_prop_enum_list *all_pipelines;
++	struct drm_property *prop;
++	int len = 0;
++	int i;
++
++	all_pipelines = kcalloc(num_pipelines + 1,
++				sizeof(*all_pipelines),
++				GFP_KERNEL);
++
++	if (!all_pipelines) {
++		drm_err(dev, "failed to allocate color pipeline\n");
++		return ERR_PTR(-ENOMEM);
++	}
++
++	/* Create default Bypass color pipeline */
++	all_pipelines[len].type = 0;
++	all_pipelines[len].name = "Bypass";
++	len++;
++
++	/* Add all other color pipelines */
++	for (i = 0; i < num_pipelines; i++, len++) {
++		all_pipelines[len].type = pipelines[i].type;
++		all_pipelines[len].name = pipelines[i].name;
++	}
++
++	prop = drm_property_create_enum(dev, DRM_MODE_PROP_ATOMIC,
++					"COLOR_PIPELINE",
++					all_pipelines, len);
++	if (!prop) {
++		kfree(all_pipelines);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	drm_object_attach_property(obj, prop, 0);
++
++	kfree(all_pipelines);
++	return prop;
++}
+diff --git a/include/drm/drm_property.h b/include/drm/drm_property.h
+index aa49b5a42bb5..2ba4062f8bfa 100644
+--- a/include/drm/drm_property.h
++++ b/include/drm/drm_property.h
+@@ -297,6 +297,11 @@ bool drm_property_replace_blob(struct drm_property_blob **blob,
+ struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *blob);
+ void drm_property_blob_put(struct drm_property_blob *blob);
+ 
++struct drm_property *
++drm_property_create_color_pipeline(struct drm_device *dev, struct drm_mode_object *obj,
++				   const struct drm_prop_enum_list *pipelines,
++				   int num_pipelines);
++
+ /**
+  * drm_property_find - find property object
+  * @dev: DRM device
+-- 
+2.56.1
+

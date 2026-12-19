@@ -1,0 +1,117 @@
+From e4e571aa0b75dd1c7e60895a43a96af8acb5a2b2 Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Sun, 6 Dec 2026 12:47:49 -0800
+Subject: [PATCH 44/47] [MAINTAINED-EXTERNALLY] drm/i915/color: expose the
+ plane LUTs' entry at 1.0
+
+The plane pre-CSC and post-CSC LUTs space their entries at i/128 and
+i/32, with one more entry at 1.0 before the two extended range entries.
+The colorops declare 128 and 32 entries, which userspace samples at
+i/127 and i/31, so every input between the ends is looked up from a
+curve that is stretched by one segment. Decoding sRGB through them
+before a pipe that re-encodes after blending comes out up to 2 codes
+high on HDR planes and 8 on SDR planes. With all 129 entries loaded at
+i/128 the same commit matches linear blending exactly.
+
+Declare the 129 and 33 entries the hardware has, so a LUT sampled at
+i/(size - 1) lands where the hardware looks it up. The post-CSC LUT
+keeps the single segment mode, since nothing loads the segment 0
+registers the multi-segment mode reads small inputs from.
+
+Fixes: 82caa1c8813f ("drm/i915/color: Program Pre-CSC registers")
+Fixes: bf0fd7375466 ("drm/i915/color: Program Plane Post CSC Registers")
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_color.c          | 12 ++++++------
+ drivers/gpu/drm/i915/display/intel_color_pipeline.c |  5 +++--
+ drivers/gpu/drm/i915/display/skl_universal_plane.c  |  2 +-
+ 3 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index 1856f8240b39..951dac31d2f8 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -4007,7 +4007,7 @@ xelpd_program_plane_pre_csc_lut(struct intel_dsb *dsb,
+ 	enum pipe pipe = to_intel_plane(state->plane)->pipe;
+ 	enum plane_id plane = to_intel_plane(state->plane)->id;
+ 	const struct drm_color_lut32 *pre_csc_lut = plane_state->hw.degamma_lut->data;
+-	int i, lut_size = 128;
++	int i, lut_size = 129;
+ 	u32 lut_val;
+ 
+ 	if (!icl_is_hdr_plane(display, plane))
+@@ -4017,7 +4017,7 @@ xelpd_program_plane_pre_csc_lut(struct intel_dsb *dsb,
+ 			   PLANE_PRE_CSC_GAMC_INDEX_ENH(pipe, plane, 0),
+ 			   PLANE_PAL_PREC_AUTO_INCREMENT);
+ 
+-	for (i = 0; i < lut_size + 3; i++) {
++	for (i = 0; i < lut_size + 2; i++) {
+ 		if (pre_csc_lut) {
+ 			if (i < lut_size)
+ 				lut_val = drm_color_lut32_extract(pre_csc_lut[i].green, 24);
+@@ -4043,13 +4043,13 @@ xelpd_load_hdr_post_csc_lut(struct intel_display *display,
+ 			    enum plane_id plane,
+ 			    const struct drm_color_lut32 *post_csc_lut)
+ {
+-	int i, lut_size = 32;
++	int i, lut_size = 33;
+ 	u32 lut_val;
+ 
+ 	intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX_ENH(pipe, plane, 0),
+ 			   PLANE_PAL_PREC_AUTO_INCREMENT);
+ 
+-	for (i = 0; i < lut_size + 3; i++) {
++	for (i = 0; i < lut_size + 2; i++) {
+ 		if (post_csc_lut) {
+ 			if (i < lut_size)
+ 				lut_val = drm_color_lut32_extract(post_csc_lut[i].green, 24);
+@@ -4075,7 +4075,7 @@ xelpd_load_sdr_post_csc_lut(struct intel_display *display,
+ 			    enum plane_id plane,
+ 			    const struct drm_color_lut32 *post_csc_lut)
+ {
+-	int i, lut_size = 32;
++	int i, lut_size = 33;
+ 	u32 lut_val;
+ 
+ 	/*
+@@ -4087,7 +4087,7 @@ xelpd_load_sdr_post_csc_lut(struct intel_display *display,
+ 	intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX(pipe, plane, 0),
+ 			   PLANE_PAL_PREC_AUTO_INCREMENT);
+ 
+-	for (i = 0; i < lut_size + 3; i++) {
++	for (i = 0; i < lut_size + 2; i++) {
+ 		if (post_csc_lut) {
+ 			if (i < lut_size)
+ 				lut_val = drm_color_lut32_extract(post_csc_lut[i].green, 16);
+diff --git a/drivers/gpu/drm/i915/display/intel_color_pipeline.c b/drivers/gpu/drm/i915/display/intel_color_pipeline.c
+index 82cfa35cde1c..3d22e455a91e 100644
+--- a/drivers/gpu/drm/i915/display/intel_color_pipeline.c
++++ b/drivers/gpu/drm/i915/display/intel_color_pipeline.c
+@@ -13,8 +13,9 @@
+ 
+ #define MAX_COLOR_PIPELINES 1
+ #define MAX_COLOROP 5
+-#define PLANE_DEGAMMA_SIZE 128
+-#define PLANE_GAMMA_SIZE 32
++/* The hardware LUTs end in an entry at 1.0 after 128 and 32 segments */
++#define PLANE_DEGAMMA_SIZE 129
++#define PLANE_GAMMA_SIZE 33
+ 
+ static const struct drm_colorop_funcs intel_colorop_funcs = {
+ 	.destroy = intel_colorop_destroy,
+diff --git a/drivers/gpu/drm/i915/display/skl_universal_plane.c b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+index 43bb026193ab..141609b8e4b2 100644
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane.c
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+@@ -1295,7 +1295,7 @@ static u32 glk_plane_color_ctl(const struct intel_plane_state *plane_state)
+ 
+ 	if (plane_state->hw.gamma_lut) {
+ 		plane_color_ctl &= ~PLANE_COLOR_PLANE_GAMMA_DISABLE;
+-		if (drm_color_lut32_size(plane_state->hw.gamma_lut) != 32)
++		if (drm_color_lut32_size(plane_state->hw.gamma_lut) != 33)
+ 			plane_color_ctl |= PLANE_COLOR_POST_CSC_GAMMA_MULTSEG_ENABLE;
+ 	}
+ 
+-- 
+2.56.1
+

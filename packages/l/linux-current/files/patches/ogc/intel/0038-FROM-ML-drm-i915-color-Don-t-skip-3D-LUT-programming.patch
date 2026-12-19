@@ -1,0 +1,62 @@
+From 1cfd980ca98a9e67da4ce3add8d5e3186f5415a1 Mon Sep 17 00:00:00 2001
+From: Chaitanya Kumar Borah <chaitanya.kumar.borah@intel.com>
+Date: Wed, 9 Dec 2026 13:36:41 +0530
+Subject: [PATCH 38/47] [FROM-ML] drm/i915/color: Don't skip 3D LUT programming
+ on a stale READY bit
+
+The MMIO path skips loading the 3D LUT values and writing LUT_3D_CTL
+while LUT_3D_READY is set, whereas the DSB path programs the LUT
+regardless. READY is only cleared by hardware, so if the load from the
+previous commit has not completed, the MMIO path would carry that over
+and skip programming the LUT until hardware clears it.
+
+Log an error but program the LUT anyway, as the DSB path does, so that
+a problem with the previous commit's load does not stop the current
+commit from programming the LUT. If that load is still copying, a frame
+can use a mix of the previous and current commit's LUT values until the
+next load completes. Vblank evasion should avoid this situation by
+keeping a commit's writes within one frame.
+
+Fixes: 65db7a1f9cf7 ("drm/i915/color: Add 3D LUT to color pipeline")
+Signed-off-by: Chaitanya Kumar Borah <chaitanya.kumar.borah@intel.com>
+Link: https://patch.msgid.link/20261209080642.370926-5-chaitanya.kumar.borah@intel.com
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_color.c | 12 ++++--------
+ 1 file changed, 4 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index f155a8cefe35..a35c025dd1fb 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -4116,11 +4116,9 @@ static void glk_load_lut_3d(struct intel_dsb *dsb,
+ 			LUT_3D_SIZE * LUT_3D_SIZE * LUT_3D_SIZE))
+ 		return;
+ 
+-	if (!dsb && intel_de_read(display, LUT_3D_CTL(pipe)) & LUT_3D_READY) {
+-		drm_err(display->drm, "[CRTC:%d:%s] 3D LUT not ready, not loading LUTs\n",
++	if (!dsb && intel_de_read(display, LUT_3D_CTL(pipe)) & LUT_3D_READY)
++		drm_err(display->drm, "[CRTC:%d:%s] 3D LUT not ready, loading LUTs anyway\n",
+ 			crtc->base.base.id, crtc->base.name);
+-		return;
+-	}
+ 
+ 	/*
+ 	 * The hardware walks the table with blue as the fastest axis, the
+@@ -4146,11 +4144,9 @@ static void glk_lut_3d_commit(struct intel_dsb *dsb, struct intel_crtc *crtc, bo
+ 	enum pipe pipe = crtc->pipe;
+ 	u32 val = 0;
+ 
+-	if (!dsb && intel_de_read(display, LUT_3D_CTL(pipe)) & LUT_3D_READY) {
+-		drm_err(display->drm, "[CRTC:%d:%s] 3D LUT not ready, not committing change\n",
++	if (!dsb && intel_de_read(display, LUT_3D_CTL(pipe)) & LUT_3D_READY)
++		drm_err(display->drm, "[CRTC:%d:%s] 3D LUT not ready, committing change anyway\n",
+ 			crtc->base.base.id, crtc->base.name);
+-		return;
+-	}
+ 
+ 	if (enable)
+ 		val = LUT_3D_ENABLE | LUT_3D_READY | LUT_3D_BIND_PLANE_1;
+-- 
+2.56.1
+
