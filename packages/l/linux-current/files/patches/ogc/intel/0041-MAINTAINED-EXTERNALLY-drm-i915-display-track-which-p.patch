@@ -1,0 +1,104 @@
+From 49f08bfea8394e64dca4910c80402b365e88724d Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Tue, 17 Nov 2026 17:25:43 -0800
+Subject: [PATCH 41/47] [MAINTAINED-EXTERNALLY] drm/i915/display: track which
+ pipes have a 3D LUT in runtime info
+
+intel_color_crtc_has_3dlut() decides from the display version and pipe
+alone, but from Xe2_LPD on XE2LPD_DE_CAP reports whether the SKU has
+the 3D LUT at all. Programming LUT_3D_CTL on a part without it, or
+offering the block to userspace, cannot work.
+
+Add a runtime lut_3d_mask, defaulting to pipes A and B from display
+version 12, limited to the pipes that are not fused off and cleared
+when the DE_CAP 3D LUT field is non-zero. Only 0 is a known encoding,
+so every other value is treated as absent.
+
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_color.c          |  5 +----
+ drivers/gpu/drm/i915/display/intel_display_device.c | 11 ++++++++++-
+ drivers/gpu/drm/i915/display/intel_display_device.h |  1 +
+ 3 files changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index 51ddc72b0616..c7743a8e1d70 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -4328,10 +4328,7 @@ intel_color_load_plane_luts(struct intel_dsb *dsb,
+ bool
+ intel_color_crtc_has_3dlut(struct intel_display *display, enum pipe pipe)
+ {
+-	if (DISPLAY_VER(display) >= 12)
+-		return pipe == PIPE_A || pipe == PIPE_B;
+-	else
+-		return false;
++	return DISPLAY_RUNTIME_INFO(display)->lut_3d_mask & BIT(pipe);
+ }
+ 
+ bool intel_color_plane_has_3dlut(struct intel_display *display,
+diff --git a/drivers/gpu/drm/i915/display/intel_display_device.c b/drivers/gpu/drm/i915/display/intel_display_device.c
+index c74256359c25..b86b9ebb0403 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_device.c
++++ b/drivers/gpu/drm/i915/display/intel_display_device.c
+@@ -999,7 +999,8 @@ static const struct platform_desc ehl_desc = {
+ 		BIT(TRANSCODER_A) | BIT(TRANSCODER_B) | \
+ 		BIT(TRANSCODER_C) | BIT(TRANSCODER_D) | \
+ 		BIT(TRANSCODER_DSI_0) | BIT(TRANSCODER_DSI_1), \
+-	.__runtime_defaults.fbc_mask = BIT(INTEL_FBC_A)
++	.__runtime_defaults.fbc_mask = BIT(INTEL_FBC_A), \
++	.__runtime_defaults.lut_3d_mask = BIT(PIPE_A) | BIT(PIPE_B)
+ 
+ static const u16 tgl_uy_ids[] = {
+ 	INTEL_TGL_GT2_IDS(ID),
+@@ -1160,6 +1161,7 @@ static const struct platform_desc adl_s_desc = {
+ 	.__runtime_defaults.has_dsc = 1,					\
+ 	.__runtime_defaults.fbc_mask = BIT(INTEL_FBC_A),			\
+ 	.__runtime_defaults.has_hdcp = 1,					\
++	.__runtime_defaults.lut_3d_mask = BIT(PIPE_A) | BIT(PIPE_B),		\
+ 	.__runtime_defaults.pipe_mask =						\
+ 		BIT(PIPE_A) | BIT(PIPE_B) | BIT(PIPE_C) | BIT(PIPE_D)
+ 
+@@ -1338,6 +1340,7 @@ static const struct platform_desc dg2_desc = {
+ 	.__runtime_defaults.has_dmc = 1,					\
+ 	.__runtime_defaults.has_dsc = 1,					\
+ 	.__runtime_defaults.has_hdcp = 1,					\
++	.__runtime_defaults.lut_3d_mask = BIT(PIPE_A) | BIT(PIPE_B),		\
+ 	.__runtime_defaults.pipe_mask =						\
+ 		BIT(PIPE_A) | BIT(PIPE_B) | BIT(PIPE_C) | BIT(PIPE_D),		\
+ 	.__runtime_defaults.port_mask = BIT(PORT_A) | BIT(PORT_B) |		\
+@@ -1942,6 +1945,10 @@ static void __intel_display_device_info_runtime_init(struct intel_display *displ
+ 		    XE2LPD_DE_CAP_DSC_REMOVED)
+ 			display_runtime->has_dsc = 0;
+ 
++		/* Only 0 (3D LUT present) is a known encoding, so treat the rest as absent */
++		if (REG_FIELD_GET(XE2LPD_DE_CAP_3DLUT_MASK, cap))
++			display_runtime->lut_3d_mask = 0;
++
+ 		if (REG_FIELD_GET(XE2LPD_DE_CAP_SCALER_MASK, cap) ==
+ 		    XE2LPD_DE_CAP_SCALER_SINGLE) {
+ 			for_each_pipe(display, pipe)
+@@ -1950,6 +1957,8 @@ static void __intel_display_device_info_runtime_init(struct intel_display *displ
+ 		}
+ 	}
+ 
++	display_runtime->lut_3d_mask &= display_runtime->pipe_mask;
++
+ 	if (DISPLAY_VER(display) >= 30)
+ 		display_runtime->edp_typec_support =
+ 			intel_de_read(display, PICA_PHY_CONFIG_CONTROL) & EDP_ON_TYPEC;
+diff --git a/drivers/gpu/drm/i915/display/intel_display_device.h b/drivers/gpu/drm/i915/display/intel_display_device.h
+index 7121e7cd9512..2d60b0b25d62 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_device.h
++++ b/drivers/gpu/drm/i915/display/intel_display_device.h
+@@ -303,6 +303,7 @@ struct intel_display_runtime_info {
+ 	u8 num_scalers[I915_MAX_PIPES];
+ 
+ 	u8 fbc_mask;
++	u8 lut_3d_mask;
+ 
+ 	bool has_hdcp;
+ 	bool has_dmc;
+-- 
+2.56.1
+

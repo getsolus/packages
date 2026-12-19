@@ -1,0 +1,83 @@
+From 819ae0ac2214b676eea09180661fda52008bed4d Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Sun, 6 Dec 2026 12:33:38 -0800
+Subject: [PATCH 43/47] [MAINTAINED-EXTERNALLY] drm/i915/color: load plane LUTs
+ with indexed DSB writes
+
+When a plane update runs from the DSB, the pre-CSC LUT on HDR planes
+lands one entry early: hardware entry N holds entry N+1 of the blob,
+which lifts black and every input below white by a step. The Panther
+Lake registers read back that way after DSB commits, while the same
+sequence over MMIO, or enable_dsb=0, puts every entry in place.
+Resetting the index before setting auto-increment does not help.
+
+Write the LUT data with indexed DSB writes as the pipe LUTs already do,
+which loads it correctly. The post-CSC LUTs were not affected but use
+the same helper so all plane LUTs are loaded the same way.
+
+Fixes: 82caa1c8813f ("drm/i915/color: Program Pre-CSC registers")
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_color.c | 25 ++++++++++++++--------
+ 1 file changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index 7c084e206cbb..1856f8240b39 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -3988,6 +3988,16 @@ xelpd_load_plane_csc_matrix(struct intel_dsb *dsb,
+ 			   ctm_to_twos_complement(input[11], 0, 12));
+ }
+ 
++/* Plain DSB writes land the pre-CSC LUT one entry early, indexed writes do not. */
++static void xelpd_plane_lut_write(struct intel_display *display, struct intel_dsb *dsb,
++				  intel_reg_t reg, u32 val)
++{
++	if (dsb)
++		intel_dsb_reg_write_indexed(dsb, reg, val);
++	else
++		intel_de_write_fw(display, reg, val);
++}
++
+ static void
+ xelpd_program_plane_pre_csc_lut(struct intel_dsb *dsb,
+ 				const struct intel_plane_state *plane_state)
+@@ -4019,9 +4029,8 @@ xelpd_program_plane_pre_csc_lut(struct intel_dsb *dsb,
+ 				lut_val = 1 << 24;
+ 		}
+ 
+-		intel_de_write_dsb(display, dsb,
+-				   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0),
+-				   lut_val);
++		xelpd_plane_lut_write(display, dsb,
++				      PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0), lut_val);
+ 	}
+ 
+ 	intel_de_write_dsb(display, dsb, PLANE_PRE_CSC_GAMC_INDEX_ENH(pipe, plane, 0), 0);
+@@ -4052,9 +4061,8 @@ xelpd_load_hdr_post_csc_lut(struct intel_display *display,
+ 				lut_val = 1 << 24;
+ 		}
+ 
+-		intel_de_write_dsb(display, dsb,
+-				   PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0),
+-				   lut_val);
++		xelpd_plane_lut_write(display, dsb,
++				      PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0), lut_val);
+ 	}
+ 
+ 	intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX_ENH(pipe, plane, 0), 0);
+@@ -4091,9 +4099,8 @@ xelpd_load_sdr_post_csc_lut(struct intel_display *display,
+ 				lut_val = 1 << 16;
+ 		}
+ 
+-		intel_de_write_dsb(display, dsb,
+-				   PLANE_POST_CSC_GAMC_DATA(pipe, plane, 0),
+-				   lut_val);
++		xelpd_plane_lut_write(display, dsb,
++				      PLANE_POST_CSC_GAMC_DATA(pipe, plane, 0), lut_val);
+ 	}
+ 
+ 	intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX(pipe, plane, 0), 0);
+-- 
+2.56.1
+

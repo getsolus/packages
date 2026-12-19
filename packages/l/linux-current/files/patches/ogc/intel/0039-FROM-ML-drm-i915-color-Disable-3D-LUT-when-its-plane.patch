@@ -1,0 +1,89 @@
+From a77b895173be39688eb8d288fa1872fee9cec406 Mon Sep 17 00:00:00 2001
+From: Swati Sharma <swati2.sharma@intel.com>
+Date: Wed, 9 Dec 2026 13:36:42 +0530
+Subject: [PATCH 39/47] [FROM-ML] drm/i915/color: Disable 3D LUT when its plane
+ is disabled
+
+LUT_3D_CTL is only written from the update path of the plane bound to
+the 3D LUT, so disabling that plane leaves the LUT enabled. That has no
+visible effect, since the LUT only applies to that plane's pixels and
+the next update of the plane rewrites LUT_3D_CTL from its new state,
+but it leaves the LUT enabled with no plane to drive it.
+
+Clear the 3D LUT control register when the plane bound to it is
+disabled.
+
+v2:
+- Drop intel_crtc_for_pipe() and the intel_crtc.h include (Jani)
+
+Fixes: 65db7a1f9cf7 ("drm/i915/color: Add 3D LUT to color pipeline")
+Signed-off-by: Swati Sharma <swati2.sharma@intel.com>
+Signed-off-by: Chaitanya Kumar Borah <chaitanya.kumar.borah@intel.com>
+Link: https://patch.msgid.link/20261209080642.370926-6-chaitanya.kumar.borah@intel.com
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_color.c         | 11 +++++++++++
+ drivers/gpu/drm/i915/display/intel_color.h         |  4 ++++
+ drivers/gpu/drm/i915/display/skl_universal_plane.c |  2 ++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index a35c025dd1fb..51ddc72b0616 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -4294,6 +4294,17 @@ void intel_color_plane_commit_arm(struct intel_dsb *dsb,
+ 		glk_lut_3d_commit(dsb, crtc, !!plane_state->hw.lut_3d);
+ }
+ 
++void intel_color_plane_disable_arm(struct intel_dsb *dsb,
++				   struct intel_plane *plane,
++				   const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(plane);
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++
++	if (intel_color_plane_has_3dlut(display, plane->pipe, plane->id))
++		glk_lut_3d_commit(dsb, crtc, false);
++}
++
+ static void
+ intel_color_load_plane_csc_matrix(struct intel_dsb *dsb,
+ 				  const struct intel_plane_state *plane_state)
+diff --git a/drivers/gpu/drm/i915/display/intel_color.h b/drivers/gpu/drm/i915/display/intel_color.h
+index 02ef30390558..9c7da2d2d77b 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.h
++++ b/drivers/gpu/drm/i915/display/intel_color.h
+@@ -13,6 +13,7 @@ struct intel_crtc_state;
+ struct intel_crtc;
+ struct intel_display;
+ struct intel_dsb;
++struct intel_plane;
+ struct intel_plane_state;
+ struct drm_property_blob;
+ enum pipe;
+@@ -49,6 +50,9 @@ void intel_color_plane_program_pipeline(struct intel_dsb *dsb,
+ 					const struct intel_plane_state *plane_state);
+ void intel_color_plane_commit_arm(struct intel_dsb *dsb,
+ 				  const struct intel_plane_state *plane_state);
++void intel_color_plane_disable_arm(struct intel_dsb *dsb,
++				   struct intel_plane *plane,
++				   const struct intel_crtc_state *crtc_state);
+ bool intel_color_crtc_has_3dlut(struct intel_display *display, enum pipe pipe);
+ bool intel_color_plane_has_3dlut(struct intel_display *display,
+ 				 enum pipe pipe, enum plane_id plane_id);
+diff --git a/drivers/gpu/drm/i915/display/skl_universal_plane.c b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+index 2636eba2ba46..43bb026193ab 100644
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane.c
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+@@ -924,6 +924,8 @@ icl_plane_disable_arm(struct intel_dsb *dsb,
+ 
+ 	icl_plane_disable_sel_fetch_arm(dsb, plane, crtc_state);
+ 
++	intel_color_plane_disable_arm(dsb, plane, crtc_state);
++
+ 	if (plane_has_normalizer(plane))
+ 		intel_de_write_dsb(display, dsb,
+ 				   PLANE_PIXEL_NORMALIZE(plane->pipe, plane->id), 0);
+-- 
+2.56.1
+

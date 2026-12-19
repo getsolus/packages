@@ -1,0 +1,122 @@
+From 1207de391a7291c3ef7adf310ed7ea55545a39c6 Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Tue, 17 Nov 2026 17:24:50 -0800
+Subject: [PATCH 40/47] [MAINTAINED-EXTERNALLY] drm/colorop: add a CRTC variant
+ of the 3D LUT colorop helper
+
+Every colorop type except the 3D LUT has a CRTC init helper, so a
+driver whose 3D LUT sits after the blender cannot expose it in a
+post-blend color pipeline.
+
+Split the property setup out of drm_plane_colorop_3dlut_init() and add
+drm_crtc_colorop_3dlut_init() on top of it, as was done for the other
+colorop types.
+
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/drm_colorop.c | 59 +++++++++++++++++++++++++++++------
+ include/drm/drm_colorop.h     |  5 +++
+ 2 files changed, 54 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_colorop.c b/drivers/gpu/drm/drm_colorop.c
+index 2f62050524b2..35bd669a261e 100644
+--- a/drivers/gpu/drm/drm_colorop.c
++++ b/drivers/gpu/drm/drm_colorop.c
+@@ -548,20 +548,14 @@ int drm_plane_colorop_mult_init(struct drm_device *dev, struct drm_colorop *colo
+ }
+ EXPORT_SYMBOL(drm_plane_colorop_mult_init);
+ 
+-int drm_plane_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *colorop,
+-				 struct drm_plane *plane,
+-				 const struct drm_colorop_funcs *funcs,
+-				 uint32_t lut_size,
+-				 enum drm_colorop_lut3d_interpolation_type interpolation,
+-				 uint32_t flags)
++static int drm_common_colorop_3dlut_init(struct drm_device *dev,
++					 struct drm_colorop *colorop,
++					 uint32_t lut_size,
++					 enum drm_colorop_lut3d_interpolation_type interpolation)
+ {
+ 	struct drm_property *prop;
+ 	int ret;
+ 
+-	ret = drm_plane_colorop_init(dev, colorop, plane, funcs, DRM_COLOROP_3D_LUT, flags);
+-	if (ret)
+-		return ret;
+-
+ 	/* LUT size */
+ 	prop = drm_property_create_range(dev, DRM_MODE_PROP_IMMUTABLE  | DRM_MODE_PROP_ATOMIC,
+ 					 "SIZE", 0, UINT_MAX);
+@@ -591,8 +585,53 @@ int drm_plane_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *col
+ 
+ 	return 0;
+ }
++
++int drm_plane_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *colorop,
++				 struct drm_plane *plane,
++				 const struct drm_colorop_funcs *funcs,
++				 uint32_t lut_size,
++				 enum drm_colorop_lut3d_interpolation_type interpolation,
++				 uint32_t flags)
++{
++	int ret;
++
++	ret = drm_plane_colorop_init(dev, colorop, plane, funcs, DRM_COLOROP_3D_LUT, flags);
++	if (ret)
++		return ret;
++
++	return drm_common_colorop_3dlut_init(dev, colorop, lut_size, interpolation);
++}
+ EXPORT_SYMBOL(drm_plane_colorop_3dlut_init);
+ 
++/**
++ * drm_crtc_colorop_3dlut_init - Initialize a post-blend DRM_COLOROP_3D_LUT
++ *
++ * @dev: DRM device
++ * @colorop: The drm_colorop object to initialize
++ * @crtc: The associated drm_crtc
++ * @funcs: control functions for the new colorop
++ * @lut_size: number of entries per dimension supported by the driver
++ * @interpolation: 3D LUT interpolation type
++ * @flags: bitmask of misc, see DRM_COLOROP_FLAG_* defines.
++ * @return zero on success, -E value on failure
++ */
++int drm_crtc_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *colorop,
++				struct drm_crtc *crtc,
++				const struct drm_colorop_funcs *funcs,
++				uint32_t lut_size,
++				enum drm_colorop_lut3d_interpolation_type interpolation,
++				uint32_t flags)
++{
++	int ret;
++
++	ret = drm_crtc_colorop_init(dev, colorop, crtc, funcs, DRM_COLOROP_3D_LUT, flags);
++	if (ret)
++		return ret;
++
++	return drm_common_colorop_3dlut_init(dev, colorop, lut_size, interpolation);
++}
++EXPORT_SYMBOL(drm_crtc_colorop_3dlut_init);
++
+ /**
+  * drm_plane_colorop_fixed_matrix_init - Initialize a DRM_COLOROP_FIXED_MATRIX
+  *
+diff --git a/include/drm/drm_colorop.h b/include/drm/drm_colorop.h
+index 657a8cff1227..ce973a390821 100644
+--- a/include/drm/drm_colorop.h
++++ b/include/drm/drm_colorop.h
+@@ -569,6 +569,11 @@ int drm_plane_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *col
+ 				 uint32_t lut_size,
+ 				 enum drm_colorop_lut3d_interpolation_type interpolation,
+ 				 uint32_t flags);
++int drm_crtc_colorop_3dlut_init(struct drm_device *dev, struct drm_colorop *colorop,
++				struct drm_crtc *crtc, const struct drm_colorop_funcs *funcs,
++				uint32_t lut_size,
++				enum drm_colorop_lut3d_interpolation_type interpolation,
++				uint32_t flags);
+ int drm_plane_colorop_fixed_matrix_init(struct drm_device *dev, struct drm_colorop *colorop,
+ 					struct drm_plane *plane,
+ 					const struct drm_colorop_funcs *funcs,
+-- 
+2.56.1
+

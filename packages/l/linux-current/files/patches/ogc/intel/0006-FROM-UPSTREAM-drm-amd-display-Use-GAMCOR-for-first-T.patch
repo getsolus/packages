@@ -1,0 +1,63 @@
+From 6d57ba858000678656f51d80626d0d5802834f57 Mon Sep 17 00:00:00 2001
+From: Harry Wentland <harry.wentland@amd.com>
+Date: Fri, 14 Aug 2026 17:18:13 -0400
+Subject: [PATCH 06/47] [FROM-UPSTREAM] drm/amd/display: Use GAMCOR for first
+ TF if YUV conversion is needed
+
+For subsampled formats we need to use GAMCOR instead of
+the DEGAM block. The color module can create a LUT for
+that if we set map_user_ramp to true. So do that when
+we have subsampled formats.
+
+Assisted-by: Claude:claude-sonnet-4.5
+Signed-off-by: Harry Wentland <harry.wentland@amd.com>
+Reviewed-by: Alex Hung <alex.hung@amd.com>
+Tested-by: Robert Mader <robert.mader@collabora.com>
+Link: https://patch.msgid.link/20260814211816.1219597-8-harry.wentland@amd.com
+(cherry picked from commit 2cc2f0ff311de3c92a44614037edfedc2a012350)
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ .../drm/amd/display/amdgpu_dm/amdgpu_dm_color.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
+index 70dcc60aaf18..1125ebac6ccb 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
+@@ -1551,6 +1551,8 @@ __set_colorop_in_tf_1d_curve(struct dc_plane_state *dc_plane_state,
+ 	struct dc_transfer_func *tf = &dc_plane_state->in_transfer_func;
+ 	struct drm_colorop *colorop = colorop_state->colorop;
+ 	struct drm_device *drm = colorop->dev;
++	struct dc_color_caps *color_caps = NULL;
++	bool is_subsampled_format;
+ 
+ 	if (colorop->type != DRM_COLOROP_1D_CURVE)
+ 		return -EINVAL;
+@@ -1564,10 +1566,23 @@ __set_colorop_in_tf_1d_curve(struct dc_plane_state *dc_plane_state,
+ 	}
+ 
+ 	drm_dbg(drm, "Degamma colorop with ID: %d\n", colorop->base.id);
+-
+ 	tf->type = TF_TYPE_PREDEFINED;
++
++	/* Check if format requires post-scale color processing (subsampled formats) */
++	is_subsampled_format = (dc_plane_state->format >= SURFACE_PIXEL_FORMAT_VIDEO_BEGIN &&
++				dc_plane_state->format < SURFACE_PIXEL_FORMAT_SUBSAMPLE_END);
++
+ 	tf->tf = amdgpu_colorop_tf_to_dc_tf(colorop_state->curve_1d_type);
+ 
++	if (dc_plane_state->ctx && dc_plane_state->ctx->dc)
++		color_caps = &dc_plane_state->ctx->dc->caps.color;
++
++	if (!mod_color_calculate_degamma_params(color_caps, tf, NULL,
++						is_subsampled_format)) {
++		drm_err(drm, "Failed to calculate degamma params\n");
++		return -EINVAL;
++	}
++
+ 	return 0;
+ }
+ EXPORT_IF_KUNIT(__set_colorop_in_tf_1d_curve);
+-- 
+2.56.1
+

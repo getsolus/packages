@@ -1,0 +1,421 @@
+From 6bd0448ffe7e5f0f10d59cea81f25193ffc63e6b Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Tue, 17 Nov 2026 17:33:18 -0800
+Subject: [PATCH 42/47] [MAINTAINED-EXTERNALLY] drm/i915/color: expose the pipe
+ 3D LUT as a CRTC color pipeline
+
+Before Xe3p_LPD the 3D LUT on pipes A and B sits after the blender, so
+it cannot be part of a plane color pipeline and userspace has no way to
+use it. Expose it on Xe2_LPD and Xe3_LPD as a post-blend color pipeline
+with a single bypassable 17x17x17 tetrahedral 3D LUT colorop.
+
+A selected pipeline replaces GAMMA_LUT, DEGAMMA_LUT and CTM in the hw
+state. The selection lives in the CRTC state so driver-internal commits
+keep it, and the pipeline's colorops are pulled into every commit that
+touches the CRTC so one without the colorop does not drop the LUT. The
+table is loaded in the noarm phase only when it changed or the CRTC is
+being enabled, and LUT_3D_CTL is written with the pipe binding in the
+arm phase.
+
+Signed-off-by: Matthew Schwartz <matthew.schwartz@linux.dev>
+---
+ drivers/gpu/drm/i915/display/intel_atomic.c   |  5 +
+ drivers/gpu/drm/i915/display/intel_color.c    | 95 ++++++++++++++++++-
+ drivers/gpu/drm/i915/display/intel_color.h    |  5 +
+ .../drm/i915/display/intel_color_pipeline.c   | 37 ++++++++
+ .../drm/i915/display/intel_color_pipeline.h   |  2 +
+ drivers/gpu/drm/i915/display/intel_display.c  | 24 +++--
+ .../drm/i915/display/intel_display_limits.h   |  1 +
+ .../drm/i915/display/intel_display_types.h    |  3 +-
+ 8 files changed, 161 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_atomic.c b/drivers/gpu/drm/i915/display/intel_atomic.c
+index 9d0d47c79dd1..f58da014e592 100644
+--- a/drivers/gpu/drm/i915/display/intel_atomic.c
++++ b/drivers/gpu/drm/i915/display/intel_atomic.c
+@@ -251,6 +251,8 @@ intel_crtc_duplicate_state(struct drm_crtc *crtc)
+ 		drm_property_blob_get(crtc_state->hw.ctm);
+ 	if (crtc_state->hw.gamma_lut)
+ 		drm_property_blob_get(crtc_state->hw.gamma_lut);
++	if (crtc_state->hw.lut_3d)
++		drm_property_blob_get(crtc_state->hw.lut_3d);
+ 
+ 	if (crtc_state->pre_csc_lut)
+ 		drm_property_blob_get(crtc_state->pre_csc_lut);
+@@ -269,6 +271,7 @@ intel_crtc_duplicate_state(struct drm_crtc *crtc)
+ 	crtc_state->update_wm_post = false;
+ 	crtc_state->fifo_changed = false;
+ 	crtc_state->preload_luts = false;
++	crtc_state->update_lut_3d = false;
+ 	crtc_state->wm.need_postvbl_update = false;
+ 	crtc_state->do_async_flip = false;
+ 	crtc_state->fb_bits = 0;
+@@ -285,6 +288,7 @@ static void intel_crtc_put_color_blobs(struct intel_crtc_state *crtc_state)
+ 	drm_property_blob_put(crtc_state->hw.degamma_lut);
+ 	drm_property_blob_put(crtc_state->hw.gamma_lut);
+ 	drm_property_blob_put(crtc_state->hw.ctm);
++	drm_property_blob_put(crtc_state->hw.lut_3d);
+ 
+ 	drm_property_blob_put(crtc_state->pre_csc_lut);
+ 	drm_property_blob_put(crtc_state->post_csc_lut);
+@@ -292,6 +296,7 @@ static void intel_crtc_put_color_blobs(struct intel_crtc_state *crtc_state)
+ 	crtc_state->hw.degamma_lut = NULL;
+ 	crtc_state->hw.gamma_lut = NULL;
+ 	crtc_state->hw.ctm = NULL;
++	crtc_state->hw.lut_3d = NULL;
+ 	crtc_state->pre_csc_lut = NULL;
+ 	crtc_state->post_csc_lut = NULL;
+ }
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index c7743a8e1d70..7c084e206cbb 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -26,6 +26,7 @@
+ 
+ #include "i9xx_plane_regs.h"
+ #include "intel_color.h"
++#include "intel_color_pipeline.h"
+ #include "intel_color_regs.h"
+ #include "intel_de.h"
+ #include "intel_display_types.h"
+@@ -185,6 +186,11 @@ static const struct intel_csc_matrix ilk_csc_matrix_rgb_to_ycbcr = {
+ 	},
+ };
+ 
++static void glk_load_lut_3d(struct intel_dsb *dsb,
++			    struct intel_crtc *crtc,
++			    const struct drm_property_blob *blob);
++static void glk_lut_3d_commit(struct intel_dsb *dsb, struct intel_crtc *crtc, bool enable);
++
+ static void intel_csc_clear(struct intel_csc_matrix *csc)
+ {
+ 	memset(csc, 0, sizeof(*csc));
+@@ -999,6 +1005,10 @@ static void icl_color_commit_noarm(struct intel_dsb *dsb,
+ 	 * On TGL+ all CSC arming issues have been properly fixed.
+ 	 */
+ 	icl_load_csc_matrix(dsb, crtc_state);
++
++	if (crtc_state->update_lut_3d)
++		glk_load_lut_3d(dsb, to_intel_crtc(crtc_state->uapi.crtc),
++				crtc_state->hw.lut_3d);
+ }
+ 
+ static void skl_color_commit_noarm(struct intel_dsb *dsb,
+@@ -1169,6 +1179,9 @@ static void icl_color_commit_arm(struct intel_dsb *dsb,
+ 	intel_de_write_dsb(display, dsb, GAMMA_MODE(crtc->pipe), crtc_state->gamma_mode);
+ 
+ 	intel_de_write_dsb(display, dsb, PIPE_CSC_MODE(crtc->pipe), crtc_state->csc_mode);
++
++	if (intel_color_crtc_has_post_blend_3dlut(display, pipe))
++		glk_lut_3d_commit(dsb, crtc, !!crtc_state->hw.lut_3d);
+ }
+ 
+ static void icl_color_post_update(const struct intel_crtc_state *crtc_state)
+@@ -2120,6 +2133,23 @@ int intel_color_check(struct intel_atomic_state *state,
+ 	    old_crtc_state->hw.background_color != new_crtc_state->hw.background_color)
+ 		new_crtc_state->uapi.color_mgmt_changed = true;
+ 
++	if (old_crtc_state->hw.lut_3d != new_crtc_state->hw.lut_3d)
++		new_crtc_state->uapi.color_mgmt_changed = true;
++
++	/* Rewriting the table is not free and may be visible, only do it when needed */
++	new_crtc_state->update_lut_3d = new_crtc_state->hw.lut_3d &&
++		(old_crtc_state->hw.lut_3d != new_crtc_state->hw.lut_3d ||
++		 intel_crtc_needs_modeset(new_crtc_state));
++
++	/* A joined pipe without its own 3D LUT cannot replicate the primary's */
++	if (new_crtc_state->hw.lut_3d &&
++	    !intel_color_crtc_has_post_blend_3dlut(display, crtc->pipe)) {
++		drm_dbg_kms(display->drm,
++			    "[CRTC:%d:%s] 3D LUT not available on this pipe\n",
++			    crtc->base.base.id, crtc->base.name);
++		return -EINVAL;
++	}
++
+ 	if (DRM_ARGB64_GETA(new_crtc_state->uapi.background_color) != 0xffff) {
+ 		drm_dbg_kms(display->drm, "New background not completely opaque\n");
+ 		return -EINVAL;
+@@ -4096,6 +4126,12 @@ xelpd_plane_load_luts(struct intel_dsb *dsb, const struct intel_plane_state *pla
+ 		xelpd_program_plane_post_csc_lut(dsb, plane_state);
+ }
+ 
++/* Before Xe3p_LPD the 3D LUT cannot be bound to a plane, it sits after the blender */
++static bool lut_3d_on_plane(struct intel_display *display)
++{
++	return DISPLAY_VER(display) >= 35;
++}
++
+ static u32 glk_3dlut_10(const struct drm_color_lut32 *color)
+ {
+ 	return REG_FIELD_PREP(LUT_3D_DATA_RED_MASK, drm_color_lut32_extract(color->red, 10)) |
+@@ -4148,8 +4184,10 @@ static void glk_lut_3d_commit(struct intel_dsb *dsb, struct intel_crtc *crtc, bo
+ 		drm_err(display->drm, "[CRTC:%d:%s] 3D LUT not ready, committing change anyway\n",
+ 			crtc->base.base.id, crtc->base.name);
+ 
+-	if (enable)
+-		val = LUT_3D_ENABLE | LUT_3D_READY | LUT_3D_BIND_PLANE_1;
++	if (enable) {
++		val = LUT_3D_ENABLE | LUT_3D_READY;
++		val |= lut_3d_on_plane(display) ? LUT_3D_BIND_PLANE_1 : LUT_3D_BIND_PIPE;
++	}
+ 
+ 	intel_de_write_dsb(display, dsb, LUT_3D_CTL(pipe), val);
+ }
+@@ -4334,10 +4372,56 @@ intel_color_crtc_has_3dlut(struct intel_display *display, enum pipe pipe)
+ bool intel_color_plane_has_3dlut(struct intel_display *display,
+ 				 enum pipe pipe, enum plane_id plane_id)
+ {
+-	return DISPLAY_VER(display) >= 35 && plane_id == PLANE_PRIMARY &&
++	return lut_3d_on_plane(display) && plane_id == PLANE_PRIMARY &&
++		intel_color_crtc_has_3dlut(display, pipe);
++}
++
++/* Older pipes have the block too, the pipe binding is only offered from Xe2_LPD */
++bool intel_color_crtc_has_post_blend_3dlut(struct intel_display *display, enum pipe pipe)
++{
++	return DISPLAY_VER(display) >= 20 && !lut_3d_on_plane(display) &&
+ 		intel_color_crtc_has_3dlut(display, pipe);
+ }
+ 
++int intel_color_add_affected_colorops(struct intel_atomic_state *state)
++{
++	struct intel_crtc_state *crtc_state;
++	struct intel_crtc *crtc;
++
++	for_each_new_intel_crtc_in_state(state, crtc, crtc_state) {
++		struct drm_colorop *colorop;
++
++		for (colorop = crtc_state->uapi.color_pipeline; colorop;
++		     colorop = colorop->next) {
++			struct drm_colorop_state *colorop_state;
++
++			colorop_state = drm_atomic_get_colorop_state(&state->base, colorop);
++			if (IS_ERR(colorop_state))
++				return PTR_ERR(colorop_state);
++		}
++	}
++
++	return 0;
++}
++
++struct drm_property_blob *
++intel_color_crtc_lut_3d(struct intel_atomic_state *state,
++			const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(state);
++	struct drm_colorop *colorop = crtc_state->uapi.color_pipeline;
++	const struct drm_colorop_state *colorop_state;
++
++	if (!colorop)
++		return NULL;
++
++	colorop_state = drm_atomic_get_new_colorop_state(&state->base, colorop);
++	if (drm_WARN_ON(display->drm, !colorop_state) || colorop_state->bypass)
++		return NULL;
++
++	return colorop_state->data;
++}
++
+ static void
+ intel_color_load_3dlut(struct intel_dsb *dsb,
+ 		       const struct intel_plane_state *plane_state)
+@@ -4386,6 +4470,11 @@ void intel_color_crtc_init(struct intel_crtc *crtc)
+ 
+ 	drm_crtc_enable_color_mgmt(&crtc->base, degamma_lut_size,
+ 				   has_ctm, gamma_lut_size);
++
++	if (intel_color_crtc_has_post_blend_3dlut(display, crtc->pipe) &&
++	    intel_color_pipeline_crtc_init(crtc))
++		drm_err(display->drm, "[CRTC:%d:%s] failed to create color pipeline\n",
++			crtc->base.base.id, crtc->base.name);
+ }
+ 
+ int intel_color_init(struct intel_display *display)
+diff --git a/drivers/gpu/drm/i915/display/intel_color.h b/drivers/gpu/drm/i915/display/intel_color.h
+index 9c7da2d2d77b..c2e6e0eb907f 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.h
++++ b/drivers/gpu/drm/i915/display/intel_color.h
+@@ -56,6 +56,11 @@ void intel_color_plane_disable_arm(struct intel_dsb *dsb,
+ bool intel_color_crtc_has_3dlut(struct intel_display *display, enum pipe pipe);
+ bool intel_color_plane_has_3dlut(struct intel_display *display,
+ 				 enum pipe pipe, enum plane_id plane_id);
++bool intel_color_crtc_has_post_blend_3dlut(struct intel_display *display, enum pipe pipe);
++int intel_color_add_affected_colorops(struct intel_atomic_state *state);
++struct drm_property_blob *
++intel_color_crtc_lut_3d(struct intel_atomic_state *state,
++			const struct intel_crtc_state *crtc_state);
+ u32 intel_color_background_color_drm_to_hw(u64 drm_background_color);
+ u64 intel_color_background_color_hw_to_drm(u32 hw_background_color);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_color_pipeline.c b/drivers/gpu/drm/i915/display/intel_color_pipeline.c
+index 0c73072819fb..82cfa35cde1c 100644
+--- a/drivers/gpu/drm/i915/display/intel_color_pipeline.c
++++ b/drivers/gpu/drm/i915/display/intel_color_pipeline.c
+@@ -190,3 +190,40 @@ int intel_color_pipeline_plane_init(struct drm_plane *plane, enum pipe pipe)
+ out:
+ 	return ret;
+ }
++
++int intel_color_pipeline_crtc_init(struct intel_crtc *crtc)
++{
++	struct drm_device *dev = crtc->base.dev;
++	struct drm_prop_enum_list pipeline;
++	struct intel_colorop *colorop;
++	int ret;
++
++	colorop = intel_colorop_create(INTEL_CRTC_CB_3DLUT);
++	if (IS_ERR(colorop))
++		return PTR_ERR(colorop);
++
++	ret = drm_crtc_colorop_3dlut_init(dev, &colorop->base, &crtc->base,
++					  &intel_colorop_funcs, LUT_3D_SIZE,
++					  DRM_COLOROP_LUT3D_INTERPOLATION_TETRAHEDRAL,
++					  DRM_COLOROP_FLAG_ALLOW_BYPASS);
++	if (ret)
++		goto cleanup;
++
++	pipeline.type = colorop->base.base.id;
++	pipeline.name = kasprintf(GFP_KERNEL, "Color Pipeline %d", colorop->base.base.id);
++	if (!pipeline.name) {
++		ret = -ENOMEM;
++		goto cleanup;
++	}
++
++	ret = drm_crtc_create_color_pipeline_property(&crtc->base, &pipeline, 1);
++	kfree(pipeline.name);
++	if (ret)
++		goto cleanup;
++
++	return 0;
++
++cleanup:
++	intel_colorop_destroy(&colorop->base);
++	return ret;
++}
+diff --git a/drivers/gpu/drm/i915/display/intel_color_pipeline.h b/drivers/gpu/drm/i915/display/intel_color_pipeline.h
+index a457d306da7f..8f29c53140f1 100644
+--- a/drivers/gpu/drm/i915/display/intel_color_pipeline.h
++++ b/drivers/gpu/drm/i915/display/intel_color_pipeline.h
+@@ -7,8 +7,10 @@
+ #define __INTEL_COLOR_PIPELINE_H__
+ 
+ struct drm_plane;
++struct intel_crtc;
+ enum pipe;
+ 
+ int intel_color_pipeline_plane_init(struct drm_plane *plane, enum pipe pipe);
++int intel_color_pipeline_crtc_init(struct intel_crtc *crtc);
+ 
+ #endif /* __INTEL_COLOR_PIPELINE_H__ */
+diff --git a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
+index 7f1f5a18c9d1..cfa86755275d 100644
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -4580,15 +4580,19 @@ intel_crtc_copy_uapi_to_hw_state_nomodeset(struct intel_atomic_state *state,
+ {
+ 	struct intel_crtc_state *crtc_state =
+ 		intel_atomic_get_new_crtc_state(state, crtc);
++	/* A selected CRTC color pipeline replaces the legacy LUTs */
++	bool legacy_color = !crtc_state->uapi.color_pipeline;
+ 
+ 	WARN_ON(intel_crtc_is_joiner_secondary(crtc_state));
+ 
+ 	drm_property_replace_blob(&crtc_state->hw.degamma_lut,
+-				  crtc_state->uapi.degamma_lut);
++				  legacy_color ? crtc_state->uapi.degamma_lut : NULL);
+ 	drm_property_replace_blob(&crtc_state->hw.gamma_lut,
+-				  crtc_state->uapi.gamma_lut);
++				  legacy_color ? crtc_state->uapi.gamma_lut : NULL);
+ 	drm_property_replace_blob(&crtc_state->hw.ctm,
+-				  crtc_state->uapi.ctm);
++				  legacy_color ? crtc_state->uapi.ctm : NULL);
++	drm_property_replace_blob(&crtc_state->hw.lut_3d,
++				  intel_color_crtc_lut_3d(state, crtc_state));
+ 	crtc_state->hw.background_color =
+ 		intel_color_background_color_drm_to_hw(crtc_state->uapi.background_color);
+ }
+@@ -4630,6 +4634,8 @@ copy_joiner_crtc_state_nomodeset(struct intel_atomic_state *state,
+ 				  primary_crtc_state->hw.gamma_lut);
+ 	drm_property_replace_blob(&secondary_crtc_state->hw.ctm,
+ 				  primary_crtc_state->hw.ctm);
++	drm_property_replace_blob(&secondary_crtc_state->hw.lut_3d,
++				  primary_crtc_state->hw.lut_3d);
+ 	secondary_crtc_state->hw.background_color = primary_crtc_state->hw.background_color;
+ 
+ 	secondary_crtc_state->uapi.color_mgmt_changed = primary_crtc_state->uapi.color_mgmt_changed;
+@@ -6313,7 +6319,7 @@ static int intel_joiner_add_affected_crtcs(struct intel_atomic_state *state)
+ 	struct intel_crtc *crtc;
+ 	u8 affected_pipes = 0;
+ 	u8 modeset_pipes = 0;
+-	int i;
++	int i, ret;
+ 
+ 	/*
+ 	 * Any plane which is in use by the joiner needs its crtc.
+@@ -6344,8 +6350,6 @@ static int intel_joiner_add_affected_crtcs(struct intel_atomic_state *state)
+ 	}
+ 
+ 	for_each_intel_crtc_in_pipe_mask(display, crtc, modeset_pipes) {
+-		int ret;
+-
+ 		crtc_state = intel_atomic_get_new_crtc_state(state, crtc);
+ 
+ 		crtc_state->uapi.mode_changed = true;
+@@ -6359,6 +6363,11 @@ static int intel_joiner_add_affected_crtcs(struct intel_atomic_state *state)
+ 			return ret;
+ 	}
+ 
++	/* Before kill_joiner_secondaries() copies uapi to hw for the secondaries */
++	ret = intel_color_add_affected_colorops(state);
++	if (ret)
++		return ret;
++
+ 	for_each_new_intel_crtc_in_state(state, crtc, crtc_state) {
+ 		/* Kill old joiner link, we may re-establish afterwards */
+ 		if (intel_crtc_needs_modeset(crtc_state) &&
+@@ -7377,7 +7386,8 @@ static void intel_atomic_dsb_finish(struct intel_atomic_state *state,
+ 	struct intel_display *display = to_intel_display(state);
+ 	struct intel_crtc_state *new_crtc_state =
+ 		intel_atomic_get_new_crtc_state(state, crtc);
+-	unsigned int size = new_crtc_state->plane_color_changed ? 8192 : 1024;
++	unsigned int size = new_crtc_state->plane_color_changed ||
++		new_crtc_state->update_lut_3d ? 8192 : 1024;
+ 
+ 	if (!new_crtc_state->use_flipq &&
+ 	    !new_crtc_state->use_dsb &&
+diff --git a/drivers/gpu/drm/i915/display/intel_display_limits.h b/drivers/gpu/drm/i915/display/intel_display_limits.h
+index 7ba7360c574e..6d0eb037a8aa 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_limits.h
++++ b/drivers/gpu/drm/i915/display/intel_display_limits.h
+@@ -172,6 +172,7 @@ enum intel_color_block {
+ 	INTEL_PLANE_CB_CSC_FF,
+ 	INTEL_PLANE_CB_POST_CSC_LUT,
+ 	INTEL_PLANE_CB_3DLUT,
++	INTEL_CRTC_CB_3DLUT,
+ 
+ 	INTEL_CB_MAX
+ };
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 8e3c7a831b1b..7f1677c37194 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -1037,7 +1037,7 @@ struct intel_crtc_state {
+ 	struct {
+ 		bool active, enable;
+ 		/* logical state of LUTs */
+-		struct drm_property_blob *degamma_lut, *gamma_lut, *ctm;
++		struct drm_property_blob *degamma_lut, *gamma_lut, *ctm, *lut_3d;
+ 		struct drm_display_mode mode, pipe_mode, adjusted_mode;
+ 		u32 background_color;
+ 		enum drm_scaling_filter scaling_filter;
+@@ -1068,6 +1068,7 @@ struct intel_crtc_state {
+ 	bool update_wm_pre, update_wm_post; /* watermarks are updated */
+ 	bool fifo_changed; /* FIFO split is changed */
+ 	bool preload_luts;
++	bool update_lut_3d; /* reload the 3D LUT table? */
+ 	bool inherited; /* state inherited from BIOS? */
+ 
+ 	/* Ask the hardware to actually async flip? */
+-- 
+2.56.1
+
