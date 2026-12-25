@@ -1,0 +1,59 @@
+From 6633d9441cf9c685159bf062cea8c5d8e8a267f6 Mon Sep 17 00:00:00 2001
+From: yurpar <yuri.paramzin@gmail.com>
+Date: Thu, 5 Nov 2026 16:26:17 +0200
+Subject: [PATCH] gcr-ssh-agent: Prompt instead of reusing a rejected stored
+ passphrase
+
+When the login keyring holds a wrong passphrase for a key, every askpass
+request from ssh-add was answered with the same stored value. ssh-add
+retries until it gets an empty answer, so it looped forever at 100% CPU
+and the client hung without ever showing a prompt.
+
+Each ssh-add run gets its own GcrSshAgentInteraction, so use the keyring
+only for its first request. A later request means the previous
+passphrase was rejected: mark it with G_TLS_PASSWORD_RETRY and go
+straight to the prompter, which then shows the existing "The unlock
+password was incorrect" warning. If the user ticks "Automatically
+unlock", the stale item is replaced on store.
+
+Closes: https://gitlab.gnome.org/GNOME/gcr/-/issues/135
+Closes: https://gitlab.gnome.org/GNOME/gcr/-/issues/151
+---
+ gcr/gcr-ssh-agent-interaction.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/gcr/gcr-ssh-agent-interaction.c b/gcr/gcr-ssh-agent-interaction.c
+index 25a962f7..53634ae8 100644
+--- a/gcr/gcr-ssh-agent-interaction.c
++++ b/gcr/gcr-ssh-agent-interaction.c
+@@ -53,6 +53,7 @@ struct _GcrSshAgentInteraction {
+ 	gchar *prompter_name;
+ 	gchar *label;
+ 	GHashTable *fields;
++	gboolean keyring_tried;
+ };
+ 
+ G_DEFINE_TYPE (GcrSshAgentInteraction, gcr_ssh_agent_interaction, G_TYPE_TLS_INTERACTION);
+@@ -208,6 +209,19 @@ gcr_ssh_agent_interaction_ask_password_async (GTlsInteraction *interaction,
+ 	task = g_task_new (interaction, cancellable, callback, user_data);
+ 	g_task_set_task_data (task, g_object_ref (password), g_object_unref);
+ 
++	if (self->keyring_tried) {
++		/* The previous passphrase was rejected by ssh-add: don't feed the
++		 * stored one again, ask the user instead */
++		g_tls_password_set_flags (password,
++					  g_tls_password_get_flags (password) | G_TLS_PASSWORD_RETRY);
++		gcr_system_prompt_open_for_prompter_async (self->prompter_name, 60,
++							   cancellable,
++							   on_prompt_open,
++							   task);
++		return;
++	}
++	self->keyring_tried = TRUE;
++
+ 	secret_password_lookupv (&schema,
+ 				 self->fields,
+ 				 cancellable,
+-- 
+GitLab
+
