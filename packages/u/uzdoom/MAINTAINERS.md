@@ -3,5 +3,3 @@ This file is used to indicate primary maintainership for this package. A package
 - Muhammad Alfi Syahrin
   - Matrix: @alfisya:matrix.org
   - Email: alfi@getsol.us
-- Alexander Vorobyev
-  - Email: avorobyev@protonmail.com
