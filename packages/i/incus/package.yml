@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : incus
-version    : 6.0.6
-release    : 3
+version    : 7.8.0
+release    : 4
 source     :
-    - https://linuxcontainers.org/downloads/incus/incus-6.0.6.tar.xz : 129a1323605d427c46c8358844f5f9447d7e2cebe0f4ada242c93cf002fb44ea
-license    : Apache-2.0
+    - https://linuxcontainers.org/downloads/incus/incus-7.8.tar.xz : 522c22e0e8372d0a1c52cc7cdb81af552747582661f5a0cbb4375b97a35c527c
 homepage   : https://linuxcontainers.org/incus/
+license    : Apache-2.0
 component  : virt
-summary    : Daemon based on liblxc offering a REST API to manage containers
+summary    : Powerful system container and virtual machine manager
 description: |
     Incus is a next generation system container and virtual machine manager.
 builddeps  :
@@ -19,46 +19,89 @@ builddeps  :
     - pkgconfig(raft)
     - pkgconfig(sqlite3)
     - golang
+    - help2man
 rundeps    :
+    - attr
     - cdrtools
-    - iptables
+    - dnsmasq
+    - edk2-ovmf
+    - iproute2
     - lxcfs
+    - nftables
     - qemu
     - rsync
     - squashfs-tools
+    - tar
+    - xdelta3
+    - xz
 setup      : |
-    # Dynamically replace VarPath with RunPath for LXC hooks
-    sed -i '/callhook/s/internalUtil.VarPath/internalUtil.RunPath/g' internal/server/instance/drivers/driver_lxc.go
-    
-    # Dynamically replace VarDir with RunDir for the daemon UNIX socket
-    sed -i 's/s.VarDir, "unix.socket"/s.RunDir, "unix.socket"/g' internal/server/sys/os.go
-    mkdir bin
+    mkdir -p bin man
 build      : |
     export GOFLAGS="-buildmode=pie -trimpath -modcacherw"
-    export CGO_LDFLAGS_ALLOW="-Wl,-z,now"
+    export CGO_LDFLAGS_ALLOW="(-Wl,-wrap,pthread_create)|(-Wl,-z,now)"
     GO_LDFLAGS="-compressdwarf=false -linkmode external"
 
-    CGO_LDFLAGS="-static" go build -v -tags "agent" -o bin/ ./cmd/incus-agent/...
-    go build -v -ldflags "${GO_LDFLAGS}" -tags "netgo" -o bin/ ./cmd/incus-migrate/...
-
-    for tool in fuidshift incus lxc-to-incus lxd-to-incus incusd incus-benchmark incus-user; do
-        go build -v -ldflags "${GO_LDFLAGS}" -tags "libsqlite3" -o bin/ ./cmd/$tool
+    for tool in fuidshift incus incus-benchmark incus-simplestreams incusd incus-user lxc-to-incus; do
+        go build -v -ldflags "${GO_LDFLAGS}" -tags "libsqlite3" -o bin/${tool} ./cmd/${tool}
     done
+    
+    # Static binaries
+    env -u GOFLAGS CGO_ENABLED=0 go build -v -tags "netgo" -o bin/incus-migrate ./cmd/incus-migrate
+    for goarch in amd64 386; do
+        suffix=$([ "${goarch}" = "amd64" ] && echo x86_64 || echo i686)
+        GOARCH="${goarch}" env -u GOFLAGS CGO_ENABLED=0 go build -v -tags "agent,netgo" -o "bin/incus-agent.linux.${suffix}" ./cmd/incus-agent
+        GOOS=windows GOARCH="${goarch}" env -u GOFLAGS CGO_ENABLED=0 go build -v -tags "agent,netgo" -o "bin/incus-agent.windows.${suffix}" ./cmd/incus-agent
+    done
+    
+    %make build-mo
+    
+    # Man pages
+    ./bin/incus manpage man/
+    ./bin/incusd manpage man/
+    help2man ./bin/fuidshift -n "uid/gid shifter" --no-info --no-discard-stderr > man/fuidshift.1
+    help2man ./bin/incus-benchmark -n "The container lightervisor - benchmark" --no-info --no-discard-stderr > man/incus-benchmark.1
+    help2man ./bin/incus-migrate -n "Physical to container migration tool" --no-info --no-discard-stderr > man/incus-migrate.1
+    help2man ./bin/lxc-to-incus -n "Convert LXC containers to Incus" --no-info --no-discard-stderr > man/lxc-to-incus.1
+    help2man ./bin/incus-agent.linux.x86_64 -n "Incus virtual machine guest agent" --no-info --no-discard-stderr > man/incus-agent.1
 install    : |
-    for tool in incus incusd incus-agent incus-user lxd-to-incus fuidshift lxc-to-incus incus-benchmark; do
-        install -v -p -Dm00755 bin/$tool $installdir/usr/bin/$tool
+    # CLI and tools
+    for tool in fuidshift incus incus-benchmark incus-migrate incus-simplestreams lxc-to-incus; do
+        %install_bin bin/${tool}
+    done
+    
+    # Daemons and VM agents
+    for tool in incusd incus-user; do
+        %install_exe bin/${tool} ${installdir}/%libdir%/${package}/${tool}
+    done
+    for agent in bin/incus-agent.*; do
+        %install_exe "${agent}" ${installdir}/%libdir%/${package}/agents/${agent##*/}
     done
 
     # Bash completions
-    ./bin/incus completion bash | install -Dm644 /dev/stdin "$installdir/usr/share/bash-completion/completions/incus"
-    ./bin/incus completion zsh | install -Dm644 /dev/stdin "$installdir/usr/share/zsh/site-functions/_incus"
-    ./bin/incus completion fish | install -Dm644 /dev/stdin "$installdir/usr/share/fish/vendor_completions.d/incus.fish"
+    ./bin/incus completion bash | %install_file /dev/stdin "${installdir}/usr/share/bash-completion/completions/incus"
+    ./bin/incus completion zsh | %install_file /dev/stdin "${installdir}/usr/share/zsh/site-functions/_incus"
+    ./bin/incus completion fish | %install_file /dev/stdin "${installdir}/usr/share/fish/vendor_completions.d/incus.fish"
 
-    install -Dm00644 $pkgfiles/incus.sysusers $installdir/%libdir%/sysusers.d/incus.conf
-    install -Dm00644 $pkgfiles/incus.tmpfiles $installdir/%libdir%/tmpfiles.d/incus.conf
-    install -Dm00644 $pkgfiles/incus.service $installdir/%libdir%/systemd/system/incus.service
-    install -Dm00644 $pkgfiles/incus.socket $installdir/%libdir%/systemd/system/incus.socket
+    # Man pages
+    %install_file -t ${installdir}/usr/share/man/man1 man/*.1
+    
+    # Translations
+    for mo in po/*.mo; do
+        lang=$(basename "${mo}" .mo)
+        %install_file ${mo} ${installdir}/usr/share/locale/${lang}/LC_MESSAGES/${package}.mo
+    done
+    
+    # License
     %install_license COPYING
+
+    # Users, groups, and services
+    %install_file ${pkgfiles}/incus.sysusers ${installdir}/%libdir%/sysusers.d/incus.conf
+    %install_file ${pkgfiles}/incus.tmpfiles ${installdir}/%libdir%/tmpfiles.d/incus.conf
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/incus.service
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/incus.socket
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/incus-user.service
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/incus-user.socket
+    %install_file -t ${installdir}/%libdir%/systemd/system ${pkgfiles}/incus-startup.service
 replaces   :
     - lxd
     - dbginfo :
