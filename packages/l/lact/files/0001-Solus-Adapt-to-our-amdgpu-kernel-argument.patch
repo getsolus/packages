@@ -1,23 +1,8 @@
-From bbb1dce3abc39f1ee09c821b0c8d7692afb46fec Mon Sep 17 00:00:00 2001
-From: uni-dos <uni.dos12@outlook.com>
-Date: Fri, 26 Jun 2026 09:59:09 -0700
-Subject: [PATCH] Adapt to Solus amdgpu kernel argument
-
----
- lact-client/src/lib.rs                 |   2 -
- lact-daemon/src/server.rs              |   2 -
- lact-daemon/src/system.rs              | 137 ++++-----------------------------
- lact-gui/src/app.rs                    |  32 --------
- lact-gui/src/app/msg.rs                |   3 -
- lact-gui/src/app/preferences_dialog.rs |  15 ----
- lact-schema/src/request.rs             |   2 -
- 7 files changed, 13 insertions(+), 180 deletions(-)
-
 diff --git a/lact-client/src/lib.rs b/lact-client/src/lib.rs
-index 08a16c1..f7e32ab 100644
+index ff5a507d..73eaf460 100644
 --- a/lact-client/src/lib.rs
 +++ b/lact-client/src/lib.rs
-@@ -139,8 +139,6 @@ impl DaemonClient {
+@@ -161,8 +161,6 @@ impl DaemonClient {
      }
  
      request_plain!(get_system_info, SystemInfo, SystemInfo);
@@ -27,10 +12,10 @@ index 08a16c1..f7e32ab 100644
      request_plain!(reset_config, RestConfig, ());
      request_with_id!(get_device_api_info, DeviceApiInfo, DeviceApiInfo);
 diff --git a/lact-daemon/src/server.rs b/lact-daemon/src/server.rs
-index 9ec8ffd..62fe03b 100644
+index b79f5af7..be1a3708 100644
 --- a/lact-daemon/src/server.rs
 +++ b/lact-daemon/src/server.rs
-@@ -230,8 +230,6 @@ async fn handle_request<'a>(
+@@ -272,8 +272,6 @@ async fn handle_request<'a>(
              ok_response(handler.set_gpu_config(id, *config).await?)
          }
          Request::ProcessList { id } => ok_response(handler.process_list(id).await?),
@@ -40,9 +25,11 @@ index 9ec8ffd..62fe03b 100644
          Request::ConfirmPendingConfig(command) => {
              ok_response(handler.confirm_pending_config(command)?)
 diff --git a/lact-daemon/src/system.rs b/lact-daemon/src/system.rs
+index eec23606..611f9f9f 100644
 --- a/lact-daemon/src/system.rs
 +++ b/lact-daemon/src/system.rs
-@@ -1,6 +1,6 @@
+@@ -1,7 +1,7 @@
+ pub mod polkit;
  pub mod power_profiles_daemon;
  
 -use anyhow::{Context, anyhow, bail, ensure};
@@ -50,7 +37,7 @@ diff --git a/lact-daemon/src/system.rs b/lact-daemon/src/system.rs
  use lact_schema::{
      AmdgpuParamsConfigurator, BootArgConfigurator, InitramfsType, SystemInfo, VersionInfo,
  };
-@@ -12,37 +12,23 @@ use nix::sys::{
+@@ -13,38 +13,23 @@ use nix::sys::{
  };
  use os_release::OsRelease;
  use std::{
@@ -91,10 +78,11 @@ diff --git a/lact-daemon/src/system.rs b/lact-daemon/src/system.rs
 -        PathBuf::from(BASE_MODULE_CONF_PATH)
 -    }
 -});
- 
+-
  pub async fn info() -> anyhow::Result<SystemInfo> {
      let kernel_version = uname().map_or_else(
-@@ -53,7 +39,9 @@ pub async fn info() -> anyhow::Result<SystemInfo> {
+         |err| {
+@@ -54,7 +39,9 @@ pub async fn info() -> anyhow::Result<SystemInfo> {
          |info| info.release().to_string_lossy().into_owned(),
      );
  
@@ -105,7 +93,7 @@ diff --git a/lact-daemon/src/system.rs b/lact-daemon/src/system.rs
          Some((mask & PP_OVERDRIVE_MASK) > 0)
      } else {
          None
-@@ -73,108 +61,9 @@ pub async fn info() -> anyhow::Result<SystemInfo> {
+@@ -74,108 +61,9 @@ pub async fn info() -> anyhow::Result<SystemInfo> {
      })
  }
  
@@ -218,34 +206,35 @@ diff --git a/lact-daemon/src/system.rs b/lact-daemon/src/system.rs
  
  fn read_current_mask() -> anyhow::Result<u64> {
 diff --git a/lact-gui/src/app.rs b/lact-gui/src/app.rs
+index c4620da2..3e5a3b11 100644
 --- a/lact-gui/src/app.rs
 +++ b/lact-gui/src/app.rs
-@@ -4,7 +4,6 @@ mod gpu_selector;
- pub mod graphs_window;
+@@ -4,7 +4,6 @@ mod detachable_page;
+ mod gpu_selector;
  mod info_dialog;
  pub(crate) mod msg;
 -mod overdrive_dialog;
+ mod page_navigation;
  pub(crate) mod pages;
  mod preferences_dialog;
- mod process_monitor;
 @@ -20,7 +19,6 @@ use crate::{
          info_dialog::{
              InfoDialog, InfoDialogConfirmation, InfoDialogData, InfoDialogId, InfoDialogMsg,
          },
 -        overdrive_dialog::{OverdriveDialog, OverdriveDialogMsg},
-         pages::displays_page::DisplaysPage,
-         preferences_dialog::{PreferencesDialog, PreferencesDialogMsg},
-         process_monitor::{ProcessMonitorWindow, ProcessMonitorWindowMsg},
-@@ -106,7 +104,6 @@ pub struct AppModel {
+         pages::{
+             displays_page::DisplaysPage,
+             graphs_page::{GraphsPage, GraphsPageMsg},
+@@ -106,7 +104,6 @@ macro_rules! setup_actions {
+ 
+ pub struct AppModel {
      daemon_client: DaemonClient,
-     graphs_window: relm4::Controller<GraphsWindow>,
-     process_monitor_window: relm4::Controller<ProcessMonitorWindow>,
 -    overdrive_dialog: relm4::Controller<OverdriveDialog>,
      preferences_dialog: relm4::Controller<PreferencesDialog>,
      about_dialog: relm4::Controller<AboutDialog>,
      info_dialog: relm4::Controller<InfoDialog>,
-@@ -268,16 +265,6 @@ impl AsyncComponent for AppModel {
-                                     },
+@@ -257,16 +254,6 @@ impl AsyncComponent for AppModel {
+                                     pack_end = &model.page_navigation.widgets().header_stack.clone(),
                                  },
  
 -                                add_top_bar = &adw::Banner {
@@ -261,7 +250,7 @@ diff --git a/lact-gui/src/app.rs b/lact-gui/src/app.rs
                                  add_top_bar = &adw::Banner {
                                      set_title: &fl!(I18N, "reconnecting-to-daemon"),
                                      add_binding: (&model.is_reconnecting, "revealed"),
-@@ -436,9 +423,6 @@ impl AsyncComponent for AppModel {
+@@ -452,9 +439,6 @@ impl AsyncComponent for AppModel {
  
          let crash_page = CrashPage::launch_default().forward(sender.input_sender(), |msg| msg);
  
@@ -271,15 +260,15 @@ diff --git a/lact-gui/src/app.rs b/lact-gui/src/app.rs
          let preferences_dialog = PreferencesDialog::detach((system_info.clone(), root.clone()));
  
          let about_dialog = AboutDialog::detach(root.clone());
-@@ -489,7 +473,6 @@ impl AsyncComponent for AppModel {
+@@ -512,7 +496,6 @@ impl AsyncComponent for AppModel {
+ 
+         let mut model = AppModel {
              daemon_client,
-             graphs_window,
-             process_monitor_window,
 -            overdrive_dialog,
              preferences_dialog,
              about_dialog,
              info_dialog,
-@@ -662,9 +645,6 @@ impl AppModel {
+@@ -693,9 +676,6 @@ impl AppModel {
              AppMsg::ShowAboutDialog => {
                  self.about_dialog.emit(AboutDialogMsg::Show);
              }
@@ -289,7 +278,7 @@ diff --git a/lact-gui/src/app.rs b/lact-gui/src/app.rs
              AppMsg::ShowServiceSetupDialog => {
                  let (manager_proxy, unit_proxy) = systemd::connect_unit_proxy().await?;
  
-@@ -838,18 +818,6 @@ impl AppModel {
+@@ -857,18 +837,6 @@ impl AppModel {
                      .await
                      .context("Could not generate snapshot")?;
              }
@@ -305,15 +294,16 @@ diff --git a/lact-gui/src/app.rs b/lact-gui/src/app.rs
 -                self.overdrive_dialog.emit(OverdriveDialogMsg::Loaded);
 -                result?;
 -            }
-             AppMsg::ResetConfig => {
+             AppMsg::EnablePstateConfig => {
+                 root.present();
                  self.info_dialog
-                     .emit(InfoDialogMsg::Show(Box::new(InfoDialogData {
 diff --git a/lact-gui/src/app/msg.rs b/lact-gui/src/app/msg.rs
+index 57373dc3..e50ab89d 100644
 --- a/lact-gui/src/app/msg.rs
 +++ b/lact-gui/src/app/msg.rs
-@@ -28,11 +28,8 @@ pub enum AppMsg {
-     DebugSnapshot,
+@@ -30,11 +30,8 @@ pub enum AppMsg {
      ShowPreferencesDialog,
+     ExperimentalFeaturesChanged,
      ShowAboutDialog,
 -    ShowOverdriveDialog,
      ShowServiceSetupDialog,
@@ -322,11 +312,12 @@ diff --git a/lact-gui/src/app/msg.rs b/lact-gui/src/app/msg.rs
 -    DisableOverdrive,
      ResetConfig,
      ResetConfigConfirmed,
-     FetchProcessList,
+     EnablePstateConfig,
 diff --git a/lact-gui/src/app/preferences_dialog.rs b/lact-gui/src/app/preferences_dialog.rs
+index 134f4160..807bb5e0 100644
 --- a/lact-gui/src/app/preferences_dialog.rs
 +++ b/lact-gui/src/app/preferences_dialog.rs
-@@ -162,21 +162,6 @@ impl relm4::Component for PreferencesDialog {
+@@ -203,21 +203,6 @@ impl relm4::Component for PreferencesDialog {
                  add = &adw::PreferencesGroup {
                      set_title: &fl!(I18N, "daemon"),
  
@@ -349,11 +340,11 @@ diff --git a/lact-gui/src/app/preferences_dialog.rs b/lact-gui/src/app/preferenc
                          set_title: &fl!(I18N, "reset-all-config"),
                          set_activatable: true,
 diff --git a/lact-schema/src/request.rs b/lact-schema/src/request.rs
-index b91d553..10704a1 100644
+index fc3ca205..96361747 100644
 --- a/lact-schema/src/request.rs
 +++ b/lact-schema/src/request.rs
-@@ -118,8 +118,6 @@ pub enum Request<'a> {
-     ProcessList {
+@@ -128,8 +128,6 @@ pub enum Request<'a> {
+     ReattachGpu {
          id: &'a str,
      },
 -    EnableOverdrive,
@@ -362,5 +353,5 @@ index b91d553..10704a1 100644
      ConfirmPendingConfig(ConfirmCommand),
      RestConfig,
 -- 
-2.54.0
+2.43.0
 
