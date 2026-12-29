@@ -1,27 +1,92 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : vapoursynth
-version    : '73'
-release    : 51
+version    : '83'
+release    : 52
 source     :
-    - https://github.com/vapoursynth/vapoursynth/archive/refs/tags/R73.tar.gz : 1bb8ffe31348eaf46d8f541b138f0136d10edaef0c130c1e5a13aa4a4b057280
+    - https://github.com/vapoursynth/vapoursynth/archive/refs/tags/R83.tar.gz : 9f024aa7398a10b3a88a592c41f9b9928a9c62ab6017599ebdb3902ae7cfdfd0
+    # comment from meson.build
+    # Runtime GLSL to SPIR-V compilation: glslang is embedded statically and always present,
+    # taken from the wrap rather than the system so the accepted dialect stays a pinned
+    # platform property instead of following whatever glslang the machine happens to have
+    - git|https://github.com/KhronosGroup/glslang.git: 168d452a4f460d24b588fed08477a81c44ee27a1 # vulkan-sdk-1.4.357.0
 homepage   : https://www.vapoursynth.com/
 license    :
     - LGPL-2.1-or-later
     - OFL-1.1
-component  : multimedia.library
+component  :
+    - ^python-vapoursynth : programming.python
+    - tools : multimedia.video
+    - multimedia.library
 summary    : A video processing framework with simplicity in mind
 description: |
     A video processing framework with simplicity in mind.
-libsplit   : false
 builddeps  :
     - pkgconfig(python3)
+    - pkgconfig(vulkan)
     - pkgconfig(zimg)
+    - binutils
+    - bison
     - cython
+    - flex
+    - meson-python
+    - patchelf
+    - python-build
+    - python-installer
+    - python-wheel
+rundeps    :
+    - tools :
+        - vapoursynth
+    - python-vapoursynth
 setup      : |
-    %autogen --disable-static
+    cp -a ${sources}/glslang.git ${workdir}/glslang
 build      : |
-    %make
+    export MESON_PACKAGE_CACHE_DIR=${workdir}
+    %pyproject_build
 install    : |
-    %make_install
+    %pyproject_install
     %install_license COPYING*
-    install -Dm00644 $pkgfiles/vapoursynth.xml -t $installdir/usr/share/mime/packages/
+
+    %install_dir ${installdir}/%libdir%
+    ln -srv %python3_sitepackages%/${package}/libvapoursynth.so.4 ${installdir}/%libdir%/libvapoursynth.so.4
+    ln -srv %python3_sitepackages%/${package}/libvsscript.so      ${installdir}/%libdir%/libvapoursynth-script.so.0
+    ln -srv ${installdir}/%libdir%/libvapoursynth.so.4            ${installdir}/%libdir%/libvapoursynth.so
+    ln -srv ${installdir}/%libdir%/libvapoursynth-script.so.0     ${installdir}/%libdir%/libvapoursynth-script.so
+
+    for f in libvapoursynthfilters{,_avx2,_zn4}.so; do
+        ln -srv %python3_sitepackages%/${package}/${f}            ${installdir}/%libdir%/${f}
+    done
+
+    # Headers
+    %install_dir ${installdir}/usr/include
+    mv %python3_sitepackages%/${package}/include ${installdir}/usr/include/${package}
+    ln -srv ${installdir}/usr/include/${package} %python3_sitepackages%/${package}/include
+
+    # pkgconfig file
+    %install_dir ${installdir}/%libdir%/pkgconfig
+    ln -srv %python3_sitepackages%/${package}/pkgconfig/vapoursynth.pc ${installdir}/%libdir%/pkgconfig/vapoursynth.pc
+
+    # VSSCRIPT_PATH export to recreate `vapoursynth register-install` (from l/less)
+    %install_dir ${installdir}/usr/share/defaults/${package}
+    cat << EOF > ${installdir}/usr/share/defaults/${package}/10_vsscript_path.sh
+    export VSSCRIPT_PATH="/usr/lib/python%python3_version%/site-packages/${package}/libvsscript.so"
+    EOF
+
+    %install_dir ${installdir}/usr/share/defaults/etc/profile.d
+    ln -srv ${installdir}/usr/share/defaults/${package}/10_vsscript_path.sh ${installdir}/usr/share/defaults/etc/profile.d/
+
+    %install_file ${pkgfiles}/vapoursynth.xml -t ${installdir}/usr/share/mime/packages/
+check      : |
+    # skip gpu
+    export VS_TEST_NO_GPU=1
+    export PYTHONPATH="%python3_sitepackages%"
+
+    python3 -m unittest discover -s test -p "*test.py"
+
+    %symlink_check
+patterns   :
+    - ^python-vapoursynth :
+        - /usr/lib/python3.*/site-packages
+    - devel :
+        - /usr/lib/python3.*/site-packages/vapoursynth/pkgconfig
+    - tools :
+        - /usr/bin/vspipe
