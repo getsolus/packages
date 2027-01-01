@@ -1,0 +1,73 @@
+From 1c4a30fe37dc273c0a12ff5eb28ce09c46e095bc Mon Sep 17 00:00:00 2001
+From: David Tatarciak <david@tatarciak.com>
+Date: Thu, 31 Dec 2026 22:12:20 +0000
+Subject: [PATCH] Reboot through logind without a session manager
+
+On desktops such as niri or sway nothing provides
+org.gnome.SessionManager, so "Restart & Update" failed. The offline
+update was then cancelled and never installed.
+
+Ask logind instead when the session manager isn't there. Keep any
+other error, because the user may have cancelled the reboot.
+---
+ src/gs-common.c | 40 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/gs-common.c b/src/gs-common.c
+index 778e6ee..efc4173 100644
+--- a/src/gs-common.c
++++ b/src/gs-common.c
+@@ -1172,6 +1172,44 @@ gs_utils_invoke_reboot_ready1_cb (GObject *source_object,
+ 	}
+ }
+ 
++static void
++gs_utils_invoke_reboot_session_manager_cb (GObject *source_object,
++					   GAsyncResult *result,
++					   gpointer user_data)
++{
++	g_autoptr(GTask) task = user_data;
++	g_autoptr(GVariant) ret_val = NULL;
++	g_autoptr(GError) local_error = NULL;
++
++	ret_val = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source_object), result, &local_error);
++	if (ret_val != NULL) {
++		g_task_return_boolean (task, TRUE);
++	} else {
++		GCancellable *cancellable;
++		/* Other desktops have no session manager; ask logind there. Any other
++		 * error can mean that the user cancelled the reboot, thus respect it. */
++		gboolean not_running = g_error_matches (local_error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
++				       g_error_matches (local_error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER);
++		const gchar *method_name = g_task_get_task_data (task);
++
++		g_dbus_error_strip_remote_error (local_error);
++		g_prefix_error (&local_error, "Failed to call %s: ", method_name);
++
++		if (!not_running) {
++			g_task_return_error (task, g_steal_pointer (&local_error));
++			return;
++		}
++
++		g_debug ("%s", local_error->message);
++
++		cancellable = g_task_get_cancellable (task);
++
++		g_bus_get (G_BUS_TYPE_SYSTEM, cancellable,
++			   gs_utils_invoke_reboot_ready1_got_system_bus_cb,
++			   g_steal_pointer (&task));
++	}
++}
++
+ static void
+ gs_utils_invoke_reboot_got_session_bus_cb (GObject *source_object,
+ 					   GAsyncResult *result,
+@@ -1261,7 +1299,7 @@ gs_utils_invoke_reboot_got_session_bus_cb (GObject *source_object,
+ 					"Reboot",
+ 					NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
+ 					G_MAXINT, cancellable,
+-					gs_utils_invoke_reboot_ready3_cb,
++					gs_utils_invoke_reboot_session_manager_cb,
+ 					g_steal_pointer (&task));
+ 	}
+ }
