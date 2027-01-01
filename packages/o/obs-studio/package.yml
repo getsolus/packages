@@ -1,16 +1,26 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : obs-studio
-version    : 32.2.2
-release    : 136
+version    : 33.0.3
+release    : 137
 source     :
-    - git|https://github.com/obsproject/obs-studio.git : 32.2.2
+    - git|https://github.com/obsproject/obs-studio.git : 33.0.3
+    # Check for bundled version of CEF in build-aux/com.obsproject.Studio.json, Example for v33.0.3:
+    # https://github.com/obsproject/obs-studio/blob/33.0.3/build-aux/com.obsproject.Studio.json#L124
+    - https://cdn-fastly.obsproject.com/downloads/cef_binary_7871_linux_x86_64_v2.tar.xz#cef.tar.gz : 3f5c74f8c4c4b24dbbe9ff4cff7ba764aa4d0a72127b96976342e4360e435db3
 homepage   : https://obsproject.com/
-license    : GPL-2.0-or-later
-component  : multimedia.video
-summary    : Open Broadcaster Software is free and open source software for video recording and live streaming.
-description: |
-    Open Broadcaster Software is free and open source software for video recording and live streaming.
+license    : GPL-2.0-only
+component  :
+    - plugin-browser : multimedia.video
+    - multimedia.video
+summary    :
+    - plugin-browser : Open Broadcaster Software Studio - CEF-based browser plugin
+    - Free and open source software for live streaming and screen recording
+description:
+    - plugin-browser : Open Broadcaster Software Studio - CEF-based browser plugin
+    - OBS Studio is software designed for capturing, compositing, encoding, recording, and streaming video content, efficiently.
 libsplit   : false
+optimize   :
+    - speed
 builddeps  :
     - pkgconfig(Qt6Svg)
     - pkgconfig(alsa)
@@ -20,15 +30,21 @@ builddeps  :
     - pkgconfig(fontconfig)
     - pkgconfig(freetype2)
     - pkgconfig(gio-2.0)
+    - pkgconfig(jack)
     - pkgconfig(jansson)
     - pkgconfig(libavcodec)
+    - pkgconfig(libavdevice)
+    - pkgconfig(libavfilter)
+    - pkgconfig(libavformat)
+    - pkgconfig(libavutil)
     - pkgconfig(libcurl)
     - pkgconfig(libdrm)
     - pkgconfig(libpci)
     - pkgconfig(libpipewire-0.3)
     - pkgconfig(libpulse)
     - pkgconfig(librist)
-    - pkgconfig(libudev)
+    - pkgconfig(libswresample)
+    - pkgconfig(libswscale)
     - pkgconfig(libv4l2)
     - pkgconfig(libva)
     - pkgconfig(libvlc)
@@ -39,37 +55,75 @@ builddeps  :
     - pkgconfig(qrcodegencpp)
     - pkgconfig(rnnoise)
     - pkgconfig(simde)
+    - pkgconfig(sndio)
     - pkgconfig(speexdsp)
     - pkgconfig(srt)
     - pkgconfig(uthash)
     - pkgconfig(uuid)
     - pkgconfig(vpl)
-    - pkgconfig(wayland-client)
-    - pkgconfig(x11-xcb)
+    - pkgconfig(x11)
     - pkgconfig(x264)
-    - pkgconfig(xcb-composite)
-    - pkgconfig(xcb-randr)
-    - pkgconfig(xcb-shm)
-    - pkgconfig(xcb-xfixes)
-    - pkgconfig(xcb-xinerama)
-    - pkgconfig(xcb-xinput)
-    - pkgconfig(xkbcommon)
-    - cef-minimal-devel
     - extra-cmake-modules
+    - libajantv2-devel
     - libdatachannel-devel
     - swig
     - websocketpp
 setup      : |
+    mkdir -p cef
+    tar -xf ${sources}/cef.tar.gz --strip-components=1 -C cef
+
+    # Must rebuild libcef_dll_wrapper, using the prebuilt wrapper
+    # causes obs to segfault whenever a browser source is added
+    cmake \
+        -G Ninja \
+        -S ${workdir}/cef \
+        -B ${workdir}/cef/wrapper-build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=${workdir}/cef/libcef_dll_wrapper
+    cmake --build ${workdir}/cef/wrapper-build --target libcef_dll_wrapper
+
+    %patch -p1 -i ${pkgfiles}/0001-load-distro-crlset.patch
+
+    # failing to load a core module stops all subsequent modules from
+    # loading in. keep obs-browser last since it may or may not exist
+    %patch -p1 -i ${pkgfiles}/0002-load-obs-browser-last.patch
+
+    # from tytan's aur, allow distro branding to appear in logs and windows
+    %patch -p1 -i ${pkgfiles}/0003-display-distro-branding.patch
+
+    # don't hardcode GNU objdump, TODO: remove when merged
+    # https://github.com/obsproject/obs-studio/pull/13763
+    %patch -p1 -i ${pkgfiles}/0004-use-cmake-objdump.patch
+
     %cmake_ninja \
-        -DCEF_ROOT_DIR="/usr/share/cef-minimal" \
+        -DCEF_ROOT_DIR="${workdir}/cef" \
         -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF \
-        -DENABLE_AJA=OFF \
         -DENABLE_BROWSER=ON \
+        -DENABLE_JACK=ON \
         -DENABLE_LIBFDK=ON \
-        -DOBS_VERSION_OVERRIDE="$version"
+        -DENABLE_SNDIO=ON \
+        -DOBS_VERSION_OVERRIDE="${version}"
 build      : |
-    %ninja_build
+    %cmake_build
 install    : |
-    %ninja_install
+    %cmake_install
+
+    %install_file -t ${installdir}/usr/share/obs/obs-modules/core/obs-browser ${pkgfiles}/crlset
+
     %install_license $installdir/usr/share/obs/obs-studio/license/*
     rm -r $installdir/usr/share/obs/obs-studio/license
+patterns   :
+    - plugin-browser :
+        - /usr/lib64/obs-modules/core/**/*.pak
+        - /usr/lib64/obs-modules/core/chrome-sandbox
+        - /usr/lib64/obs-modules/core/icudtl.dat
+        - /usr/lib64/obs-modules/core/libEGL.so
+        - /usr/lib64/obs-modules/core/libGLESv2.so
+        - /usr/lib64/obs-modules/core/libcef.so
+        - /usr/lib64/obs-modules/core/libvk_swiftshader.so
+        - /usr/lib64/obs-modules/core/libvulkan.so.1
+        - /usr/lib64/obs-modules/core/obs-browser-page
+        - /usr/lib64/obs-modules/core/obs-browser.so
+        - /usr/lib64/obs-modules/core/v8_context_snapshot.bin
+        - /usr/lib64/obs-modules/core/vk_swiftshader_icd.json
+        - /usr/share/obs/obs-modules/core/obs-browser
